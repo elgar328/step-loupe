@@ -79,6 +79,13 @@
     background: #1c2027cc; border: 1px solid var(--line);
   }
 
+  /* in the view's corner: how many faces have no inside drawn */
+  #unfilled {
+    position: absolute; left: 12px; bottom: 10px; pointer-events: none;
+    font-size: 11.5px; color: var(--muted);
+  }
+  #unfilled[hidden] { display: none; }
+
   .btn {
     flex: none; font-weight: 600; font-size: 12px; line-height: 1; color: #fff;
     background: var(--accent); border: 0; border-radius: 7px; padding: 8px 12px; cursor: pointer;
@@ -296,6 +303,7 @@
       <div id="welcome">Drop a STEP file here</div>
       <div id="status" hidden></div>
     </div>
+    <div id="unfilled" hidden></div>
     <div id="vm">
       <button type="button" id="vm-btn" title="View settings" aria-label="View settings" aria-expanded="false" aria-controls="vm-panel"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sliders-horizontal"/></svg></button>
       <div id="vm-panel" hidden>
@@ -304,6 +312,9 @@
         </div>
         <div class="vm-row">Projection
           <div class="seg" id="seg-proj"><button type="button" data-v="persp" aria-pressed="true">Perspective</button><button type="button" data-v="ortho" aria-pressed="false">Orthographic</button></div>
+        </div>
+        <div class="vm-row">Faces
+          <div class="seg" id="seg-faces"><button type="button" data-v="shaded" aria-pressed="true">Shaded</button><button type="button" data-v="clear" aria-pressed="false">See-through</button><button type="button" data-v="off" aria-pressed="false">Off</button></div>
         </div>
         <hr>
         <button type="button" class="vm-act" id="vm-fit" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-scan"/></svg>Fit to view</button>
@@ -444,11 +455,15 @@ const scene = new THREE.Scene();
 // One camera per projection; the orthographic one keeps its half-height in `top`.
 const persp = new THREE.PerspectiveCamera(50, 1, 0.001, 1e7);
 const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.001, 1e7);
-const PROJ_KEY = 'step-loupe-projection'; // not under the hand-over prefix
-function storedProjection() {
-  try { return localStorage.getItem(PROJ_KEY); } catch (_) { return null; }
+// What the view menu remembers; the keys are not under the hand-over prefix.
+const PROJ_KEY = 'step-loupe-projection', FACES_KEY = 'step-loupe-faces';
+function stored(key) {
+  try { return localStorage.getItem(key); } catch (_) { return null; }
 }
-let camera = storedProjection() === 'ortho' ? ortho : persp;
+function store(key, v) {
+  try { localStorage.setItem(key, v); } catch (_) {}
+}
+let camera = stored(PROJ_KEY) === 'ortho' ? ortho : persp;
 camera.position.set(1, 1, 1);
 let aspect = 1;
 // Rebuilt by setUp() and setProjection(): OrbitControls fixes its orbit axis from
@@ -456,6 +471,11 @@ let aspect = 1;
 let controls = new OrbitControls(camera, renderer.domElement);
 let root = new THREE.Group();
 scene.add(root);
+// The light comes from over the viewer's left shoulder wherever the view turns, so
+// a face seen is a face lit, and faces at one angle to the view still differ.
+const light = new THREE.DirectionalLight(0xffffff, 2.4);
+const LIGHT_FROM = new THREE.Vector3(-0.45, 0.7, 1); // in the camera's axes
+scene.add(light, new THREE.AmbientLight(0xffffff, 0.75));
 
 function resize() {
   const w = view.clientWidth, h = view.clientHeight;
@@ -463,22 +483,36 @@ function resize() {
   aspect = w / h;
   updateProjection();
   // Line widths are in CSS pixels, the same at any device pixel ratio.
-  for (const m of [M.edges, M.hiLine, M.fallback]) m.resolution.set(w, h);
+  for (const m of [M.edges, M.hiBack, M.hiLine, M.fallback]) m.resolution.set(w, h);
 }
 function updateProjection() {
   persp.aspect = aspect; persp.updateProjectionMatrix();
   ortho.left = -ortho.top * aspect; ortho.right = ortho.top * aspect; ortho.updateProjectionMatrix();
 }
 window.addEventListener('resize', resize);
-(function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, camera); })();
+(function loop() {
+  requestAnimationFrame(loop);
+  controls.update();
+  light.position.copy(LIGHT_FROM).applyQuaternion(camera.quaternion);
+  renderer.render(scene, camera);
+})();
 
 // ---- materials ----
 const HI = 0x45c2ff; // highlight
+const FACE = 0x8d99ab, HI_FACE = 0x2f86bd;
 const M = {
+  // Faces lie behind the lines on them: each layer is pushed back further than the
+  // one drawn over it at the same depth (faces, the selected faces, edges). One pass
+  // is enough for both sides, as the shading does not depend on their order.
+  face: new THREE.MeshLambertMaterial({ color: FACE, side: THREE.DoubleSide, forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: 3, polygonOffsetUnits: 3 }),
+  hiFace: new THREE.MeshLambertMaterial({ color: HI_FACE, side: THREE.DoubleSide, forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2 }),
   // Pushed back a little so a highlighted copy drawn over an edge, at the same
   // depth, always wins; vertices and highlights keep their true depth.
   // Colours come per segment: edges grey, wireframe curves amber (EDGE_RGB, WIRE_RGB).
   edges: new LineMaterial({ color: 0xffffff, vertexColors: true, linewidth: 1.2, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
+  // The selected edges where a face hides them: drawn dark through everything, then
+  // covered by hiLine where they are in sight.
+  hiBack: new LineMaterial({ color: 0x2a6f94, linewidth: 1.7, depthTest: false, depthWrite: false }),
   hiLine: new LineMaterial({ color: HI, linewidth: 1.7 }),
   fallback: new LineMaterial({ color: 0xff4444, linewidth: 3, dashed: true, dashSize: 0.5, gapSize: 0.3 }),
   pt: new THREE.PointsMaterial({ color: 0x888888, size: 4, sizeAttenuation: false }),
@@ -488,31 +522,58 @@ const M = {
 };
 const EDGE_RGB = [0.80, 0.83, 0.88], WIRE_RGB = [0.95, 0.68, 0.33];
 resize(); // now that M exists, size renderer + line-material resolution
-// Opaque draw order, the one three.js gave one object per edge/vertex (it orders
-// ties by material): edges, highlighted edges, fallback edges, vertices,
-// highlighted vertices — vertex dots stay visible on highlighted edges.
-const ORDER = { edges: 0, hiLine: 1, fallback: 2, pt: 3, hiPt: 4 };
+// Draw order: faces, then the lines on them: edges, highlighted edges (hidden, then
+// in sight), fallback edges, vertices, highlighted vertices — vertex dots stay
+// visible on highlighted edges.
+const ORDER = { face: -2, hiFace: -1, edges: 0, hiBack: 0.5, hiLine: 1, fallback: 2, pt: 3, hiPt: 4 };
 
 // ---- state ----
 let HLMAP = {};         // node id -> extra render ids to highlight (features/PMI)
 // Render id -> where it is drawn. All edges share one line object and all
-// vertices one points object, so a frame is a few draw calls however large the
-// file: an edge is a run of segments ({ start, count }, in segments), a vertex
-// one point ({ start }), a mesh its own object ({ obj }).
+// vertices one points object, and all faces one mesh, so a frame is a few draw
+// calls however large the file: an edge is a run of segments ({ start, count }, in
+// segments), a vertex one point ({ start }), a face a run of triangles ({ start,
+// count }, in triangles), a display mesh its own object ({ obj }).
 let ranges = new Map();
 let edgeSegs = new Float32Array(0);  // merged edge segments, 6 floats each
 let vertexPts = new Float32Array(0); // merged vertex points, 3 floats each
-// The highlight: copies of the selected edges/vertices drawn over the base,
+let faceMesh = null;    // the merged faces, or null when none is filled
+let faceCount = [0, 0]; // the file's faces, and how many of them are filled
+let faceMode = ['clear', 'off'].find((m) => m === stored(FACES_KEY)) || 'shaded';
+// The highlight: copies of the selected edges/vertices/faces drawn over the base,
 // and the meshes switched to the highlight material.
 let hiNode = null, hiObjs = [], hiMeshes = [];
 
 function clearScene() {
+  clearHighlight(); // first: it shares buffers with what goes next
   scene.remove(root);
   root.traverse(o => { o.geometry?.dispose(); });
   root = new THREE.Group(); scene.add(root);
   ranges.clear();
   edgeSegs = new Float32Array(0); vertexPts = new Float32Array(0);
-  hiNode = null; hiObjs = []; hiMeshes = [];
+  faceMesh = null; faceCount = [0, 0];
+  showFaces();
+}
+
+// Put the faces and what belongs to them on screen as `faceMode` says. With faces
+// off, the view is lines alone and nothing is hidden, so the highlight is one
+// bright line.
+function showFaces() {
+  const on = faceMode !== 'off', clear = faceMode === 'clear';
+  M.face.opacity = clear ? 0.28 : 1;
+  M.hiFace.opacity = clear ? 0.5 : 1;
+  for (const m of [M.face, M.hiFace]) m.depthWrite = !clear;
+  // three.js draws see-through things after all solid ones, whatever their order.
+  // Over see-through faces, the highlight has to count as one of them.
+  for (const m of [M.face, M.hiFace, M.hiBack, M.hiLine, M.hiPt]) {
+    if (m.transparent !== clear) { m.transparent = clear; m.needsUpdate = true; }
+  }
+  M.hiPt.depthTest = M.hiPt.depthWrite = !on;
+  if (faceMesh) faceMesh.visible = on;
+  for (const o of hiObjs) if (o.material === M.hiFace || o.material === M.hiBack) o.visible = on;
+  const [all, filled] = faceCount, note = document.getElementById('unfilled');
+  note.hidden = !on || filled === all;
+  note.textContent = `${num(all - filled)} of ${num(all)} faces not filled`;
 }
 
 // A polyline's points as segment pairs, written into `out` from segment `at`.
@@ -526,10 +587,10 @@ function putSegments(out, at, d) {
 
 // Kinds of geometry the reader sends; a fallback is a straight segment
 // standing in for an edge whose curve could not be sampled.
-const KIND = { line: 0, fallback: 1, point: 2, mesh: 3 };
+const KIND = { line: 0, fallback: 1, point: 2, mesh: 3, face: 4 };
 
-// The reader's geometry comes in runs of [rows, d, tri], in node id order: each
-// item is four numbers in `rows` (node id, kind, its floats in `d`, its indices
+// The reader's geometry comes in runs of [rows, d, tri], in the order it was made:
+// each item is four numbers in `rows` (node id, kind, its floats in `d`, its indices
 // in `tri`). Calls fn(id, kind, d, tri) for each item, with views of its values.
 function eachGeom(geom, fn) {
   for (const [rows, d, tri] of geom) {
@@ -548,16 +609,20 @@ function buildObjects(geom, wire) {
   const box = new THREE.Box3();
   const points = [];   // every drawn position, for the camera fit
   const segCount = d => Math.max(0, d.length / 3 - 1);
-  let nSeg = 0, nFall = 0, nPt = 0;
-  eachGeom(geom, (id, kind, d) => {
+  let nSeg = 0, nFall = 0, nPt = 0, nVert = 0, nTri = 0;
+  eachGeom(geom, (id, kind, d, tri) => {
     if (kind === KIND.line) nSeg += segCount(d);
     else if (kind === KIND.fallback) nFall += segCount(d);
     else if (kind === KIND.point) nPt++;
+    else if (kind === KIND.face) { nVert += d.length / 6; nTri += tri.length / 3; }
   });
   const segs = new Float32Array(nSeg * 6), fall = new Float32Array(nFall * 6);
   const segColors = new Float32Array(nSeg * 6);
   const fallDist = new Float32Array(nFall * 2), pts = new Float32Array(nPt * 3);
-  let s = 0, f = 0, p = 0;
+  // Normals as signed bytes, four to a vertex to keep them aligned.
+  const facePos = new Float32Array(nVert * 3), faceNor = new Int8Array(nVert * 4);
+  const faceTri = new Uint32Array(nTri * 3);
+  let s = 0, f = 0, p = 0, v = 0, t = 0;
   eachGeom(geom, (id, kind, d, tri) => {
     if (kind === KIND.line || kind === KIND.fallback) {
       const n = segCount(d);
@@ -584,6 +649,15 @@ function buildObjects(geom, wire) {
       pts.set(d, p * 3);
       ranges.set(id, { type: 'point', start: p });
       p++;
+    } else if (kind === KIND.face) {
+      ranges.set(id, { type: 'face', start: t / 3, count: tri.length / 3 });
+      for (let i = 0; i < tri.length; i++) faceTri[t++] = tri[i] + v;
+      for (let i = 0; i < d.length; i += 6, v++) {
+        for (let c = 0; c < 3; c++) {
+          facePos[v * 3 + c] = d[i + c];
+          faceNor[v * 4 + c] = Math.round(d[i + 3 + c] * 127);
+        }
+      }
     } else if (kind === KIND.mesh) {
       // Meshes stay one object each: they are see-through, and three.js sorts
       // see-through objects far to near, which a merged mesh would lose.
@@ -605,6 +679,14 @@ function buildObjects(geom, wire) {
     box.union(obj.geometry.boundingBox);
     root.add(obj);
   };
+  if (nTri) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(facePos, 3));
+    geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(faceNor, 4), 3, 0, true));
+    geo.setIndex(new THREE.BufferAttribute(faceTri, 1));
+    faceMesh = new THREE.Mesh(geo, M.face);
+    add(faceMesh, ORDER.face);
+  }
   if (nSeg) {
     const geo = new LineSegmentsGeometry();
     geo.setPositions(segs);
@@ -627,7 +709,7 @@ function buildObjects(geom, wire) {
     obj.visible = false;   // vertices show only when highlighted (M.hiPt)
   }
   edgeSegs = segs; vertexPts = pts;
-  points.push(segs, fall, pts);
+  points.push(segs, fall, pts, facePos);
   return { box, points };
 }
 
@@ -665,7 +747,7 @@ function setUp(axis) {
 function setProjection(kind) {
   const next = kind === 'ortho' ? ortho : persp;
   pressSeg('seg-proj', kind);
-  try { localStorage.setItem(PROJ_KEY, kind); } catch (_) {}
+  store(PROJ_KEY, kind);
   if (next === camera) return;
   const target = controls.target;
   const dir = camera.position.clone().sub(target);
@@ -685,6 +767,12 @@ function setProjection(kind) {
   updateProjection();
   newControls();
 }
+function setFaces(mode) {
+  faceMode = mode;
+  store(FACES_KEY, mode);
+  pressSeg('seg-faces', mode);
+  showFaces();
+}
 function viewSize() {
   return lastFit.box.isEmpty() ? 1 : lastFit.box.getSize(new THREE.Vector3()).length() || 1;
 }
@@ -699,8 +787,10 @@ document.getElementById('vm-btn').addEventListener('click', () =>
   openMenu(document.getElementById('vm-panel').hidden));
 for (const b of document.getElementById('seg-up').children) b.addEventListener('click', () => setUp(b.dataset.v));
 for (const b of document.getElementById('seg-proj').children) b.addEventListener('click', () => setProjection(b.dataset.v));
+for (const b of document.getElementById('seg-faces').children) b.addEventListener('click', () => setFaces(b.dataset.v));
 document.getElementById('vm-fit').addEventListener('click', () => { openMenu(false); fitCamera(lastFit); });
 pressSeg('seg-proj', camera === ortho ? 'ortho' : 'persp');
+pressSeg('seg-faces', faceMode);
 // Ways out: the button again, a press anywhere else, or Escape.
 document.addEventListener('pointerdown', (e) => {
   if (!document.getElementById('vm').contains(e.target)) openMenu(false);
@@ -759,13 +849,13 @@ function collectIds(node, out) {
   for (const c of (node.children || [])) collectIds(c, out);
 }
 
-// Copy the given runs of `src` (in units of `size` floats) into one array,
+// Copy the given runs of `src` (in units of `size` numbers) into one array,
 // merging runs that sit next to each other into one copy.
 function gatherRuns(src, runs, size) {
   runs.sort((a, b) => a[0] - b[0]);
   let total = 0;
   for (const [, n] of runs) total += n;
-  const out = new Float32Array(total * size);
+  const out = new src.constructor(total * size);
   let at = 0;
   for (let i = 0; i < runs.length;) {
     let [start, n] = runs[i++];
@@ -782,11 +872,11 @@ function selectNode(node) {
   hiNode = node;
   const ids = new Set(); collectIds(node, ids);
   // Features/PMI reference geometry indirectly; HLMAP lists the render ids to
-  // light up (edge lines / vertex points of the referenced faces & edges).
+  // light up (the referenced faces & edges, with their lines / vertex points).
   const hl = HLMAP[node.id] || [];
   hl.forEach(i => ids.add(i));
   const hlSet = new Set(hl);
-  const segRuns = [], ptRuns = [];
+  const segRuns = [], ptRuns = [], faceRuns = [];
   for (const id of ids) {
     const r = ranges.get(id);
     if (!r || r.fallback) continue;        // fallback keeps its red dashed look
@@ -797,17 +887,31 @@ function selectNode(node) {
       // referenced via HLMAP; selecting a solid/face lights up its edges, not
       // their endpoint points.
       if (id === node.id || hlSet.has(id)) ptRuns.push([r.start, 1]);
+    } else if (r.type === 'face') {
+      faceRuns.push([r.start, r.count]);
     } else {
       r.obj.material = M.hiMesh;
       hiMeshes.push(r.obj);
     }
   }
+  if (faceRuns.length) {
+    // The merged faces' own vertices, by a smaller index.
+    const geo = new THREE.BufferGeometry(), all = faceMesh.geometry;
+    for (const k of ['position', 'normal']) geo.setAttribute(k, all.getAttribute(k));
+    geo.setIndex(new THREE.BufferAttribute(gatherRuns(all.index.array, faceRuns, 3), 1));
+    geo.boundingSphere = all.boundingSphere;
+    const obj = new THREE.Mesh(geo, M.hiFace);
+    obj.renderOrder = ORDER.hiFace;
+    hiObjs.push(obj);
+  }
   if (segRuns.length) {
     const geo = new LineSegmentsGeometry();
     geo.setPositions(gatherRuns(edgeSegs, segRuns, 6));
-    const obj = new LineSegments2(geo, M.hiLine);
-    obj.renderOrder = ORDER.hiLine;
-    hiObjs.push(obj);
+    for (const k of ['hiBack', 'hiLine']) {
+      const obj = new LineSegments2(geo, M[k]);
+      obj.renderOrder = ORDER[k];
+      hiObjs.push(obj);
+    }
   }
   if (ptRuns.length) {
     const geo = new THREE.BufferGeometry();
@@ -817,6 +921,7 @@ function selectNode(node) {
     hiObjs.push(obj);
   }
   for (const o of hiObjs) root.add(o);
+  showFaces();
   dimRest(hiObjs.length > 0 || hiMeshes.length > 0);
 }
 
@@ -828,11 +933,17 @@ function dimRest(on) {
   const k = on ? DIM : 1;
   M.edges.color.setScalar(k);
   M.fallback.color.setHex(0xff4444).multiplyScalar(k);
+  M.face.color.setHex(FACE).multiplyScalar(k);
 }
 
 function clearHighlight() {
   dimRest(false);
-  for (const o of hiObjs) { root.remove(o); o.geometry.dispose(); }
+  for (const o of hiObjs) {
+    root.remove(o);
+    // The faces' vertices are the merged mesh's; disposing would free them there.
+    if (o.material === M.hiFace) for (const k of ['position', 'normal']) o.geometry.deleteAttribute(k);
+    o.geometry.dispose();
+  }
   for (const m of hiMeshes) m.material = M.mesh;
   hiNode = null; hiObjs = []; hiMeshes = [];
 }
@@ -1137,6 +1248,8 @@ async function loadBlob(blob, up = 'y') {
   const wire = new Set((out.nodes || [])
     .filter((n) => n && (n.kind === 'Curve' || n.kind === 'Point')).map((n) => n.id));
   lastFit = buildObjects(geom, wire);
+  faceCount = out.faces || faceCount;
+  showFaces();
   setUp(up);
   tree.appendChild(buildTree(linkTree(out)));
   setDrop('none');

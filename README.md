@@ -25,8 +25,10 @@ Try it on a sample file (NIST CTC 05, public domain):
 - **Open from a URL:** add `?file=<url>` to the address (the file's host must
   allow CORS).
 - **View menu:** the settings button at the view's top right switches to Z
-  up (or add `&up=z` to a `?file=` address), to an orthographic view, or fits
-  the model back into the view.
+  up (or add `&up=z` to a `?file=` address), to an orthographic view, shows
+  the faces shaded, see-through or not at all, or fits the model back into the
+  view. Planes, cylinders and cones are filled; other faces show their edges
+  only.
 
 ## Build
 

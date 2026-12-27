@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Faces are filled and shaded, so a model reads as a solid shape instead of
+  lines alone. Planes, cylinders and cones are filled for now; any other face
+  keeps its lines, the view's corner counts the faces left unfilled, and a
+  face's details say why.
+- **Faces** in the view menu: **Shaded**, **See-through**, or **Off** for lines
+  alone. The choice is remembered.
+
+### Changed
+
+- Selecting a face, or a dimension or tolerance on one, colours the face as
+  well as its edges. Selected edges behind a face show through it, darker.
+
 ## [0.1.6] - 2026-11-26
 
 ### Changed
