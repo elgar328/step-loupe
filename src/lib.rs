@@ -6,12 +6,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
+use step_io::model;
 use step_io::scene::{
     ApprovalDate, Edge, Face, Feature, FeatureGeometry, GeometricSet, NurbsCurve, Person,
-    ProductDef, Rgb, Scene, SetElement, Solid, SurfaceModel, Transform, Vertex,
+    ProductDef, Rgb, Scene, SetElement, Solid, SurfaceKind, SurfaceModel, Transform, Vertex,
 };
-use step_io::EntityKey;
+use step_io::{EntityKey, Orientation};
 use wasm_bindgen::prelude::*;
+
+mod tess;
+
+use tess::{dot, fill, mul, norm, sub, Carrier, FaceMesh, P3};
 
 // ---------- 4x4 transforms (row-major, p' = M·p, column vectors) ----------
 
@@ -40,6 +45,12 @@ fn apply(m: &Mat, p: [f64; 3]) -> [f64; 3] {
         m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
         m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
     ]
+}
+
+/// Turn a direction by a placement, without moving it. A placement only turns and
+/// moves, so a unit normal stays one.
+fn apply_dir(m: &Mat, d: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|i| m[i][0] * d[0] + m[i][1] * d[1] + m[i][2] * d[2])
 }
 
 // ---------- JSON shapes ----------
@@ -152,15 +163,19 @@ const LINE: u32 = 0;
 const FALLBACK: u32 = 1;
 const POINT: u32 = 2;
 const MESH: u32 = 3;
+/// A face's inside, on its surface. Its vertices are six numbers in `d`: x,y,z and
+/// the surface's normal.
+const FACE: u32 = 4;
 
 /// Floats and indices gathered before they go to the sink.
 const GEOMETRY_RUN: usize = 1 << 18;
 
-/// Rendered geometry, sent to the sink in runs, in node id order. Each item is
-/// four numbers in `rows` (node id, kind, its floats in `d`, its indices in
-/// `tri`) and its values: x,y,z points in `d` (a polyline, one point, or mesh
-/// vertices) and mesh triangle indices in `tri`. An item is never split
-/// between runs.
+/// Rendered geometry, sent to the sink in runs, in the order it is made (a face
+/// after its edges, though its node id is lower). Each item is four numbers in
+/// `rows` (node id, kind, its floats in `d`, its indices in `tri`) and its values:
+/// x,y,z points in `d` (a polyline, one point, or mesh vertices; a face's also
+/// carry normals) and triangle indices in `tri`. An item is never split between
+/// runs.
 struct Geometry<'a> {
     sink: &'a Sink,
     rows: Vec<u32>,
@@ -260,7 +275,8 @@ pub fn load_step(source: &Source, sink: &Sink) {
 
     let scene = model.scene();
     let (curves, size) = edge_curves(&scene);
-    let mut b = Builder::new(sink, CURVE_SAG * size, curves);
+    let sag = CURVE_SAG * size;
+    let mut b = Builder::new(sink, sag, edge_lines(curves, sag), FaceReader::new(&scene));
     b.json.raw(r#"{"ok":true,"header":"#);
     b.json.value(&header);
     b.json.raw(r#","report":"#);
@@ -472,6 +488,8 @@ pub fn load_step(source: &Source, sink: &Sink) {
         json.raw(r#","hl":"#);
         json.value(&out_hl);
     }
+    json.raw(r#","faces":"#);
+    json.value(&b.faces);
     json.raw(r#","warnings":"#);
     let warnings: Vec<String> = scene.warnings().iter().map(ToString::to_string).collect();
     json.value(&warnings);
@@ -487,7 +505,7 @@ struct Builder<'a> {
     /// Whether a node has been written out, by id.
     listed: Vec<bool>,
     geom: Geometry<'a>,
-    /// Geometry EntityKey -> rendered leaf ids (edge lines, vertex points) under
+    /// Geometry EntityKey -> rendered ids (faces, edge lines, vertex points) under
     /// it, accumulated across every placed instance. Lets features/PMI resolve
     /// the faces/edges they reference back to highlightable 3D objects.
     hl_ids: HashMap<EntityKey, Vec<u32>>,
@@ -495,12 +513,16 @@ struct Builder<'a> {
     /// How far a sampled curve may stray from its chord, in model units
     /// (`tessellate_nurbs`'s `sag`).
     sag: f64,
-    /// Each edge's curve as a NURBS, made once for every placed instance.
-    curves: HashMap<EntityKey, NurbsCurve>,
+    /// Each edge's curve as a polyline, made once for every placed instance. The
+    /// lines drawn and the faces' boundaries are the same points.
+    lines: EdgeLines,
+    reader: FaceReader<'a>,
+    /// Faces placed, and how many of them are filled.
+    faces: [u32; 2],
 }
 
 impl<'a> Builder<'a> {
-    fn new(sink: &'a Sink, sag: f64, curves: HashMap<EntityKey, NurbsCurve>) -> Self {
+    fn new(sink: &'a Sink, sag: f64, lines: EdgeLines, reader: FaceReader<'a>) -> Self {
         Builder {
             next: 0,
             json: Json::new(sink),
@@ -509,7 +531,9 @@ impl<'a> Builder<'a> {
             hl_ids: HashMap::new(),
             groups: Vec::new(),
             sag,
-            curves,
+            lines,
+            reader,
+            faces: [0; 2],
         }
     }
 
@@ -849,8 +873,9 @@ impl<'a> Builder<'a> {
         self.put(id, "Wireframe", "Wireframe".into(), meta, children)
     }
 
-    /// One face's tree node id plus the ids of its edges (for highlight
-    /// aggregation). Shared by a solid's outer shell and its void cavities.
+    /// One face's tree node id plus the ids drawn for it, itself and its edges (for
+    /// highlight aggregation). Shared by a solid's outer shell and its void
+    /// cavities.
     fn face_node(
         &mut self,
         face: &Face<'_>,
@@ -858,6 +883,18 @@ impl<'a> Builder<'a> {
         imap: &mut HashMap<EntityKey, u32>,
     ) -> (u32, Vec<u32>) {
         let fid = self.imap_id(imap, face.key());
+        if self.built(fid) {
+            // already listed in this instance
+            let mut ids = vec![fid];
+            for bound in face.bounds() {
+                ids.extend(
+                    bound
+                        .oriented_edges()
+                        .filter_map(|(e, _)| imap.get(&e.key())),
+                );
+            }
+            return (fid, ids);
+        }
         let sk = kind_name(&format!("{:?}", face.surface().kind()));
         let mut fmeta = vec![kv("surface", &sk)];
         if let Some(c) = face.color() {
@@ -874,13 +911,14 @@ impl<'a> Builder<'a> {
         }
         fmeta.push(kv("orientation", &format!("{:?}", face.orientation())));
         let mut bounds = Vec::new();
-        let mut face_edge_ids: Vec<u32> = Vec::new();
+        // An unfilled face's own id has nothing drawn under it.
+        let mut drawn = vec![fid];
         for bound in face.bounds() {
             let bid = self.imap_id(imap, bound.key());
             let mut edges = Vec::new();
             for (edge, _fwd) in bound.oriented_edges() {
                 let eid = self.edge_node(&edge, world, imap);
-                face_edge_ids.push(eid);
+                drawn.push(eid);
                 edges.push(i64::from(eid));
             }
             bounds.push(i64::from(self.put(
@@ -891,13 +929,23 @@ impl<'a> Builder<'a> {
                 edges,
             )));
         }
-        // a feature referencing this face highlights the face's edges
-        self.hl_ids
-            .entry(face.key())
-            .or_default()
-            .extend(&face_edge_ids);
+        self.faces[0] += 1;
+        match self.reader.fill(face, &self.lines) {
+            Ok(m) => {
+                self.faces[1] += 1;
+                let vertices = m.pos.iter().zip(&m.nor).flat_map(|(p, n)| {
+                    let (p, n) = (apply(world, *p), apply_dir(world, *n));
+                    [p[0], p[1], p[2], n[0], n[1], n[2]].map(|c| c as f32)
+                });
+                self.geom
+                    .push(fid, FACE, vertices, m.tri.iter().flatten().copied());
+            }
+            Err(why) => fmeta.push(kv("filled", &format!("no ({why})"))),
+        }
+        // a feature referencing this face highlights the face and its edges
+        self.hl_ids.entry(face.key()).or_default().extend(&drawn);
         let node = self.put(fid, "Face", format!("Face ({sk})"), fmeta, bounds);
-        (node, face_edge_ids)
+        (node, drawn)
     }
 
     fn edge_node(
@@ -912,7 +960,7 @@ impl<'a> Builder<'a> {
             return eid;
         }
         self.hl_ids.entry(edge.key()).or_default().push(eid);
-        let (d, fallback) = sample_edge(edge, self.curves.get(&edge.key()), world, self.sag);
+        let (d, fallback) = sample_edge(edge, self.lines.get(&edge.key()), world);
         self.geom
             .push(eid, if fallback { FALLBACK } else { LINE }, d, []);
         let curve = edge.curve();
@@ -1158,20 +1206,11 @@ fn def_label_meta(def: &ProductDef<'_>) -> (String, Vec<[String; 2]>) {
     (label, meta)
 }
 
-/// Sample an edge, by its curve as a NURBS, into a flat polyline (`[x,y,z,
-/// ...]`) baked to `world`. Falls back to a straight segment between the
-/// endpoints when the edge has no NURBS.
-fn sample_edge(
-    edge: &Edge<'_>,
-    nurbs: Option<&NurbsCurve>,
-    world: &Mat,
-    sag: f64,
-) -> (Vec<f32>, bool) {
-    if let Some(nc) = nurbs {
-        let pts = tessellate_nurbs(&nc.control_points, &nc.weights, &nc.knots, nc.degree, sag);
-        if pts.len() >= 2 {
-            return (flatten_world(&pts, world), false);
-        }
+/// An edge's polyline, flat (`[x,y,z, ...]`) and baked to `world`. Falls back to a
+/// straight segment between the endpoints when the edge has none.
+fn sample_edge(edge: &Edge<'_>, line: Option<&Vec<P3>>, world: &Mat) -> (Vec<f32>, bool) {
+    if let Some(pts) = line {
+        return (flatten_world(pts, world), false);
     }
     // fallback: straight line between the two vertices
     let mut out = Vec::new();
@@ -1191,6 +1230,182 @@ fn flatten_world(pts: &[[f64; 3]], world: &Mat) -> Vec<f32> {
         d.extend([c[0] as f32, c[1] as f32, c[2] as f32]);
     }
     d
+}
+
+// ---------- faces ----------
+
+/// Each edge's curve as a polyline in the model's own frame, by edge. An edge
+/// without a usable curve is missing.
+type EdgeLines = HashMap<EntityKey, Vec<P3>>;
+
+fn edge_lines(curves: HashMap<EntityKey, NurbsCurve>, sag: f64) -> EdgeLines {
+    curves
+        .into_iter()
+        .map(|(key, c)| {
+            let line = tessellate_nurbs(&c.control_points, &c.weights, &c.knots, c.degree, sag);
+            (key, line)
+        })
+        .filter(|(_, line)| line.len() >= 2)
+        .collect()
+}
+
+/// A gap in a boundary is refused past this part of the boundary's size.
+const LOOP_GAP: f64 = 1e-2;
+
+/// Reads faces out of the model for `tess`.
+struct FaceReader<'a> {
+    model: &'a model::StepModel,
+    /// The model's angle unit in radians.
+    angle: f64,
+}
+
+impl<'a> FaceReader<'a> {
+    fn new(scene: &Scene<'a>) -> Self {
+        FaceReader {
+            model: scene.model(),
+            angle: scene.units().angle.map_or(1.0, |u| u.to_si),
+        }
+    }
+
+    /// The face's triangles, or why there are none.
+    fn fill(&self, face: &Face<'_>, lines: &EdgeLines) -> Result<FaceMesh, &'static str> {
+        let carrier = self.carrier(face.surface().kind())?;
+        fill(&carrier, &face_loops(face, lines)?).map_err(tess::Unfilled::reason)
+    }
+
+    fn carrier(&self, kind: SurfaceKind<'_>) -> Result<Carrier, &'static str> {
+        let frame = |r| self.frame(r).ok_or("surface without a placement");
+        Ok(match kind {
+            SurfaceKind::Plane(s) => {
+                let (o, z, x) = frame(&s.position)?;
+                Carrier::Plane { o, z, x }
+            }
+            SurfaceKind::Cylindrical(s) => {
+                let (o, z, x) = frame(&s.position)?;
+                let r = s.radius;
+                Carrier::Cylinder { o, z, x, r }
+            }
+            SurfaceKind::Conical(s) => {
+                let (o, z, x) = frame(&s.position)?;
+                let (r, half) = (s.radius, s.semi_angle * self.angle);
+                Carrier::Cone { o, z, x, r, half }
+            }
+            _ => return Err("surface type not supported"),
+        })
+    }
+
+    /// A placement's origin, axis and reference direction, the last two of unit
+    /// length and square to each other.
+    fn frame(&self, r: &model::Axis2Placement3dRef) -> Option<(P3, P3, P3)> {
+        let model::Axis2Placement3dRef::Axis2Placement3d(id) = r else {
+            return None;
+        };
+        let f = &self.model[*id];
+        let model::CartesianPointRef::CartesianPoint(at) = &f.location else {
+            return None;
+        };
+        let xyz = |v: &[f64]| [0, 1, 2].map(|i| v.get(i).copied().unwrap_or(0.0));
+        let direction = |d: &Option<model::DirectionRef>| match d {
+            Some(model::DirectionRef::Direction(i)) => unit(xyz(&self.model[*i].direction_ratios)),
+            _ => None,
+        };
+        let z = match f.axis {
+            Some(_) => direction(&f.axis)?,
+            None => [0.0, 0.0, 1.0],
+        };
+        // A direction along the axis leaves only rounding behind.
+        let square = |v: P3| {
+            let across = sub(v, mul(z, dot(v, z)));
+            unit(across).filter(|_| norm(across) > 1e-9)
+        };
+        // Any direction square to the axis will do: it only says where angles start.
+        let x = direction(&f.ref_direction)
+            .and_then(square)
+            .or_else(|| square([1.0, 0.0, 0.0]))
+            .or_else(|| square([0.0, 1.0, 0.0]))?;
+        Some((xyz(&self.model[*at].coordinates), z, x))
+    }
+}
+
+fn unit(v: P3) -> Option<P3> {
+    let n = norm(v);
+    (n.is_finite() && n > 0.0).then(|| mul(v, 1.0 / n))
+}
+
+/// The face's boundaries as closed polylines, each without its last point (which
+/// repeats the first). A vertex loop is its one point.
+fn face_loops(face: &Face<'_>, lines: &EdgeLines) -> Result<Vec<Vec<P3>>, &'static str> {
+    let mut out = Vec::new();
+    for bound in face.bounds() {
+        if let Some(v) = bound.vertex() {
+            out.push(vec![v
+                .point()
+                .ok_or("boundary vertex without a point")?
+                .xyz()]);
+            continue;
+        }
+        let edges: Vec<_> = bound.oriented_edges().collect();
+        let mut lp: Vec<P3> = Vec::new();
+        let mut gap = 0.0f64;
+        for (edge, way) in &edges {
+            let mut line = lines
+                .get(&edge.key())
+                .ok_or("edge without a curve")?
+                .clone();
+            if edges.len() > 1 {
+                if let Some(at) = closed_at(edge) {
+                    line = start_at(line, at);
+                }
+            }
+            if *way == Orientation::Reversed {
+                line.reverse();
+            }
+            if let Some(last) = lp.last() {
+                gap = gap.max(dist3(*last, line[0]));
+            }
+            for p in line {
+                if lp.last() != Some(&p) {
+                    lp.push(p);
+                }
+            }
+        }
+        let (Some(&first), Some(&last)) = (lp.first(), lp.last()) else {
+            return Err("empty boundary");
+        };
+        gap = gap.max(dist3(first, last));
+        let size = lp.iter().map(|p| dist3(*p, first)).fold(0.0, f64::max);
+        if gap > LOOP_GAP * size {
+            return Err("gap in the boundary");
+        }
+        if lp.len() > 1 && first == last {
+            lp.pop();
+        }
+        out.push(lp);
+    }
+    if out.is_empty() {
+        return Err("no boundary");
+    }
+    Ok(out)
+}
+
+/// Where an edge that ends where it starts does so. Its curve starts at its own
+/// origin instead (the same test as step-io's `Edge::to_nurbs`).
+fn closed_at(edge: &Edge<'_>) -> Option<P3> {
+    let (s, e) = (edge.start()?.point()?.xyz(), edge.end()?.point()?.xyz());
+    let far = s.iter().chain(&e).fold(0.0f64, |m, c| m.max(c.abs()));
+    (dist3(s, e) <= 1e-9 * (1.0 + far)).then_some(s)
+}
+
+/// A closed polyline, walked from the point `at` on it instead.
+fn start_at(line: Vec<P3>, at: P3) -> Vec<P3> {
+    let from = |i: usize| point_segment_dist(at, line[i], line[i + 1]);
+    let n = line.len() - 1; // the last point repeats the first
+    let near = (0..n).min_by(|&i, &j| from(i).total_cmp(&from(j)));
+    let mut out = vec![at];
+    let rest = (0..n).map(|k| line[(near.unwrap_or(0) + 1 + k) % n]);
+    out.extend(rest.filter(|p| *p != at));
+    out.push(at);
+    out
 }
 
 // ---------- NURBS evaluation (rational B-spline) ----------
@@ -1410,4 +1625,180 @@ fn kv(k: &str, v: &str) -> [String; 2] {
 fn rgb_hex(c: Rgb) -> String {
     let q = |x: f64| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
     format!("#{:02x}{:02x}{:02x}", q(c.red), q(c.green), q(c.blue))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> model::StepModel {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/sample/nist-ctc05.step");
+        let file = std::fs::File::open(path).expect("the sample is in the repository");
+        let (model, _) = step_io::read(std::io::BufReader::new(file)).expect("it reads");
+        model
+    }
+
+    /// Every face of the model: its surface's name and its triangles.
+    fn faces(model: &model::StepModel) -> Vec<(String, Result<FaceMesh, &'static str>)> {
+        let scene = model.scene();
+        let (curves, size) = edge_curves(&scene);
+        let lines = edge_lines(curves, CURVE_SAG * size);
+        let reader = FaceReader::new(&scene);
+        let one = |f: Face<'_>| {
+            let kind = kind_name(&format!("{:?}", f.surface().kind()));
+            (kind, reader.fill(&f, &lines))
+        };
+        scene.all_faces().map(one).collect()
+    }
+
+    /// Twice the triangle's area, along its normal.
+    fn turn(m: &FaceMesh, t: [u32; 3]) -> P3 {
+        let [a, b, c] = t.map(|i| m.pos[i as usize]);
+        let (u, v) = (sub(b, a), sub(c, a));
+        [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ]
+    }
+
+    /// The areas are OpenCASCADE's, in square inches.
+    #[test]
+    fn fills_the_sample() {
+        let mut filled: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+        let mut left = 0;
+        for (kind, mesh) in faces(&sample()) {
+            match mesh {
+                Ok(m) => {
+                    let sum = filled.entry(kind).or_default();
+                    sum.0 += 1;
+                    let area = |t: &[u32; 3]| 0.5 * norm(turn(&m, *t));
+                    sum.1 += m.tri.iter().map(area).sum::<f64>();
+                }
+                Err(why) => {
+                    assert_eq!(why, "surface type not supported", "{kind}");
+                    left += 1;
+                }
+            }
+        }
+        assert_eq!(left, 14);
+        let want = [
+            ("Conical", 13, 34.172),
+            ("Cylindrical", 67, 472.020),
+            ("Plane", 62, 808.308),
+        ];
+        assert_eq!(filled.len(), want.len());
+        for (kind, n, area) in want {
+            let (count, got) = filled[kind];
+            assert_eq!(count, n, "{kind}");
+            assert!((got - area).abs() < 1e-3 * area, "{kind}: {got}");
+        }
+    }
+
+    /// The side of a cone from radius 1 to 2, 30 degrees steep. The angle is
+    /// written in degrees, and both circles start at the reference direction, a
+    /// quarter turn before the seam.
+    const CONE: &str = "\
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('','',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=CARTESIAN_POINT('',(0.,0.,1.7320508075688772));
+#3=DIRECTION('',(0.,0.,1.));
+#4=DIRECTION('',(1.,0.,0.));
+#5=AXIS2_PLACEMENT_3D('',#1,#3,#4);
+#6=AXIS2_PLACEMENT_3D('',#2,#3,#4);
+#7=CIRCLE('',#5,1.);
+#8=CIRCLE('',#6,2.);
+#9=CARTESIAN_POINT('',(0.,1.,0.));
+#10=CARTESIAN_POINT('',(0.,2.,1.7320508075688772));
+#11=VERTEX_POINT('',#9);
+#12=VERTEX_POINT('',#10);
+#13=DIRECTION('',(0.,0.5,0.8660254037844386));
+#14=VECTOR('',#13,1.);
+#15=LINE('',#9,#14);
+#16=EDGE_CURVE('',#11,#11,#7,.T.);
+#17=EDGE_CURVE('',#12,#12,#8,.T.);
+#18=EDGE_CURVE('',#11,#12,#15,.T.);
+#19=ORIENTED_EDGE('',*,*,#16,.T.);
+#20=ORIENTED_EDGE('',*,*,#18,.T.);
+#21=ORIENTED_EDGE('',*,*,#17,.F.);
+#22=ORIENTED_EDGE('',*,*,#18,.F.);
+#23=EDGE_LOOP('',(#19,#20,#21,#22));
+#24=FACE_OUTER_BOUND('',#23,.T.);
+#25=CONICAL_SURFACE('',#5,1.,30.);
+#26=ADVANCED_FACE('',(#24),#25,.T.);
+#27=OPEN_SHELL('',(#26));
+#28=SHELL_BASED_SURFACE_MODEL('',(#27));
+#29=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#30=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#31=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
+#32=PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.017453292519943295),#30);
+#33=DIMENSIONAL_EXPONENTS(0.,0.,0.,0.,0.,0.,0.);
+#34=(CONVERSION_BASED_UNIT('DEGREE',#32)NAMED_UNIT(#33)PLANE_ANGLE_UNIT());
+#35=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#29,#34,#31))REPRESENTATION_CONTEXT('',''));
+#36=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#5,#28),#35);
+ENDSEC;
+END-ISO-10303-21;
+";
+
+    #[test]
+    fn cone_in_degrees_with_a_seam() {
+        let (model, _) = step_io::read(CONE.as_bytes()).expect("it reads");
+        let faces = faces(&model);
+        let [(_, mesh)] = faces.as_slice() else {
+            panic!("{} faces", faces.len());
+        };
+        let m = mesh.as_ref().expect("fills");
+        let area: f64 = m.tri.iter().map(|t| 0.5 * norm(turn(m, *t))).sum();
+        // Pi (r1 + r2) times the slant, less the circles' chords.
+        let want = 6.0 * std::f64::consts::PI;
+        assert!((area - want).abs() < 1e-3 * want, "{area}");
+    }
+
+    /// A placed face's normals turn with it and do not move with it.
+    #[test]
+    fn placed_normals() {
+        // A turn about x + y + z, then a move far off.
+        let world = [
+            [0.0, 0.0, 1.0, 1e4],
+            [1.0, 0.0, 0.0, -2e4],
+            [0.0, 1.0, 0.0, 3e4],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut seen = 0;
+        for (_, mesh) in faces(&sample()) {
+            let Ok(mut m) = mesh else { continue };
+            m.pos = m.pos.iter().map(|p| apply(&world, *p)).collect();
+            m.nor = m.nor.iter().map(|n| apply_dir(&world, *n)).collect();
+            for t in &m.tri {
+                let n = turn(&m, *t);
+                if norm(n) < 1e-9 {
+                    continue;
+                }
+                seen += 1;
+                for i in t {
+                    let at = m.nor[*i as usize];
+                    assert!((norm(at) - 1.0).abs() < 1e-9);
+                    assert!(dot(n, at) > 0.5 * norm(n));
+                }
+            }
+        }
+        assert!(seen > 1000);
+    }
+
+    /// A closed curve starts at its own origin, not at the edge's vertex.
+    #[test]
+    fn closed_line_from_its_vertex() {
+        let (a, b, c) = ([0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 3.0, 0.0]);
+        let line = vec![a, b, c, a];
+        let between = [2.0, 0.0, 0.0];
+        assert_eq!(start_at(line.clone(), between), [between, b, c, a, between]);
+        assert_eq!(start_at(line.clone(), c), [c, a, b, c]);
+        assert_eq!(start_at(line, a), [a, b, c, a]);
+    }
 }
