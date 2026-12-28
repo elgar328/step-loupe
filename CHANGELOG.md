@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The view menu scrolls on a small screen instead of being cut off.
+- A damaged or hostile file can no longer use up the browser's memory. A model
+  too large to show opens in part, and the warnings say so.
 
 ## [0.1.6] - 2026-11-26
 

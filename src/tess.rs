@@ -603,8 +603,10 @@ fn rise_snap(surface: &Surface, size: f64) -> f64 {
     }
 }
 
-/// More rows, or more pieces of rows, than this and the face is not real.
-const MOST: usize = 1_000_000;
+/// More points in a boundary, more rows, or more pieces of either than this and the
+/// face is not real. Nothing that a face makes may grow past it: a file of a few
+/// kilobytes can ask for any number of them.
+pub const MOST: usize = 1_000_000;
 
 /// The most the edge lines turn from one point to the next, about.
 const LINE_STEP: f64 = 0.08;
@@ -773,6 +775,7 @@ fn cut_at_rows(
     let count = rows.len() - 1;
     let mut bands: Vec<Vec<Raw>> = vec![Vec::new(); count];
     let mut passes: Vec<Vec<Pass>> = vec![Vec::new(); count + 1];
+    let mut cuts = 0;
     for s in raw {
         let up = s.h[1] >= s.h[0];
         let (lo, hi) = (s.h[0].min(s.h[1]), s.h[0].max(s.h[1]));
@@ -816,6 +819,10 @@ fn cut_at_rows(
             });
             if last {
                 break;
+            }
+            cuts += 1;
+            if cuts > MOST {
+                return Err(Unfilled::Vast);
             }
             passes[i + 1].push(Pass {
                 a: to.0,

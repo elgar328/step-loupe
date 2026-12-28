@@ -141,11 +141,15 @@ impl<'a> Json<'a> {
         self.buf.extend_from_slice(s.as_bytes());
     }
 
-    fn value<T: Serialize + ?Sized>(&mut self, v: &T) {
+    /// Returns how many bytes it took.
+    fn value<T: Serialize + ?Sized>(&mut self, v: &T) -> usize {
+        let before = self.buf.len();
         serde_json::to_writer(&mut self.buf, v).expect("the bundle's values serialize");
+        let bytes = self.buf.len() - before;
         if self.buf.len() >= TEXT_PIECE {
             self.flush();
         }
+        bytes
     }
 
     fn flush(&mut self) {
@@ -166,6 +170,17 @@ const MESH: u32 = 3;
 /// A face's inside, on its surface. Its vertices are six numbers in `d`: x,y,z and
 /// the surface's normal.
 const FACE: u32 = 4;
+
+/// The most a model may take in the page, in bytes of geometry and tree: more than
+/// twice the largest real one's. A file of a few kilobytes can ask for any amount:
+/// parts that hold parts twice over double with every level.
+const ROOM: usize = 1 << 30;
+/// The most levels of an assembly.
+const DEEP: usize = 200;
+/// What an id in a list to highlight takes there, as text and once read, about.
+const ID: usize = 40;
+/// What a byte of the tree's text takes in the page once it is read, about.
+const READ: usize = 4;
 
 /// Floats and indices gathered before they go to the sink.
 const GEOMETRY_RUN: usize = 1 << 18;
@@ -199,21 +214,18 @@ impl<'a> Geometry<'a> {
         kind: u32,
         d: impl IntoIterator<Item = f32>,
         tri: impl IntoIterator<Item = u32>,
-    ) {
+    ) -> usize {
         let (d0, tri0) = (self.d.len(), self.tri.len());
         // A non-finite coordinate goes in as 0, so it cannot spoil the view's bounds.
         self.d
             .extend(d.into_iter().map(|x| if x.is_finite() { x } else { 0.0 }));
         self.tri.extend(tri);
-        self.rows.extend([
-            id,
-            kind,
-            (self.d.len() - d0) as u32,
-            (self.tri.len() - tri0) as u32,
-        ]);
+        let (d, tri) = (self.d.len() - d0, self.tri.len() - tri0);
+        self.rows.extend([id, kind, d as u32, tri as u32]);
         if self.d.len() + self.tri.len() >= GEOMETRY_RUN {
             self.flush();
         }
+        4 + d + tri
     }
 
     fn flush(&mut self) {
@@ -274,14 +286,11 @@ pub fn load_step(source: &Source, sink: &Sink) {
     };
 
     let scene = model.scene();
-    let (curves, size) = edge_curves(&scene);
+    let mut room = ROOM;
+    let (curves, size) = edge_curves(&scene, &mut room);
     let sag = CURVE_SAG * size;
-    let mut b = Builder::new(
-        sink,
-        sag,
-        edge_lines(curves, sag),
-        FaceReader::new(&scene, sag),
-    );
+    let lines = edge_lines(curves, sag, &mut room);
+    let mut b = Builder::new(sink, sag, lines, FaceReader::new(&scene, sag), room);
     b.json.raw(r#"{"ok":true,"header":"#);
     b.json.value(&header);
     b.json.raw(r#","report":"#);
@@ -314,19 +323,19 @@ pub fn load_step(source: &Source, sink: &Sink) {
     // never lose their geometry.
     let mut orphans = Vec::new();
     for solid in scene.all_solids() {
-        if !emitted.contains(&solid.key()) {
+        if !emitted.contains(&solid.key()) && !b.full() {
             let mut imap = HashMap::new();
             orphans.push(i64::from(b.solid_node(&solid, &IDENTITY, &mut imap)));
         }
     }
     for sm in scene.all_surface_models() {
-        if !emitted.contains(&sm.key()) {
+        if !emitted.contains(&sm.key()) && !b.full() {
             let mut imap = HashMap::new();
             orphans.push(i64::from(b.surface_model_node(&sm, &IDENTITY, &mut imap)));
         }
     }
     for set in scene.all_geometric_sets() {
-        if !emitted.contains(&set.key()) {
+        if !emitted.contains(&set.key()) && !b.full() {
             let mut imap = HashMap::new();
             orphans.push(i64::from(b.set_node(&set, &IDENTITY, &mut imap)));
         }
@@ -353,8 +362,12 @@ pub fn load_step(source: &Source, sink: &Sink) {
         let mut hl: Vec<u32> = Vec::new();
         for g in f.geometry() {
             meta.push(kv("ref", &fg_label(&g)));
-            if let Some(ids) = fg_key(&g).and_then(|k| b.hl_ids.get(&k)) {
-                hl.extend(ids);
+            let key = fg_key(&g).filter(|k| b.hl_ids.contains_key(k));
+            if let Some(key) = key {
+                // Listed here, and kept for the PMI on it.
+                if b.fits(b.hl_ids[&key].len(), ID + 4) {
+                    hl.extend(&b.hl_ids[&key]);
+                }
             }
         }
         if !hl.is_empty() {
@@ -379,7 +392,7 @@ pub fn load_step(source: &Source, sink: &Sink) {
         if let Some(feat) = dt.datum_feature() {
             if let Some((feat_node_id, hl)) = feat_map.get(&feat.key()) {
                 meta.push(kv("based on", &format!("Feature #{feat_node_id}")));
-                if !hl.is_empty() {
+                if !hl.is_empty() && b.fits(hl.len(), ID) {
                     out_hl.insert(id, hl.clone());
                 }
             }
@@ -401,7 +414,7 @@ pub fn load_step(source: &Source, sink: &Sink) {
         };
         let mut hl: Vec<u32> = Vec::new();
         for f in d.features() {
-            apply_feature_ref(&mut meta, &mut hl, &feat_map, &f);
+            apply_feature_ref(&mut b, &mut meta, &mut hl, &feat_map, &f);
         }
         if !hl.is_empty() {
             out_hl.insert(id, hl);
@@ -430,7 +443,7 @@ pub fn load_step(source: &Source, sink: &Sink) {
         }
         let mut hl: Vec<u32> = Vec::new();
         if let Some(f) = t.feature() {
-            apply_feature_ref(&mut meta, &mut hl, &feat_map, &f);
+            apply_feature_ref(&mut b, &mut meta, &mut hl, &feat_map, &f);
         }
         if !hl.is_empty() {
             out_hl.insert(id, hl);
@@ -466,9 +479,12 @@ pub fn load_step(source: &Source, sink: &Sink) {
     let mut meshes = Vec::new();
     for g in scene.all_mesh_groups() {
         for m in g.meshes() {
+            if b.full() {
+                break;
+            }
             let id = b.next();
             let tris = m.triangles();
-            b.geom.push(
+            b.draw(
                 id,
                 MESH,
                 m.points().into_iter().flat_map(|p| p.map(|c| c as f32)),
@@ -490,13 +506,25 @@ pub fn load_step(source: &Source, sink: &Sink) {
         json.value(&units);
     }
     if !out_hl.is_empty() {
+        // One list at a time: together they may be far more than a piece.
         json.raw(r#","hl":"#);
-        json.value(&out_hl);
+        for (i, (id, ids)) in out_hl.iter().enumerate() {
+            json.raw(if i == 0 { "{" } else { "," });
+            json.raw(&format!("\"{id}\":"));
+            json.value(ids);
+        }
+        json.raw("}");
     }
     json.raw(r#","faces":"#);
     json.value(&b.faces);
     json.raw(r#","warnings":"#);
-    let warnings: Vec<String> = scene.warnings().iter().map(ToString::to_string).collect();
+    let short = b
+        .short
+        .then(|| "the model is too large to show: part of it was left out".to_string());
+    let warnings: Vec<String> = short
+        .into_iter()
+        .chain(scene.warnings().iter().map(ToString::to_string))
+        .collect();
     json.value(&warnings);
     json.raw("}");
     json.flush();
@@ -524,10 +552,20 @@ struct Builder<'a> {
     reader: FaceReader<'a>,
     /// Faces placed, and how many of them are filled.
     faces: [u32; 2],
+    /// Bytes that may still go to the page, or be kept for it.
+    room: usize,
+    /// Whether something was left out for want of room.
+    short: bool,
 }
 
 impl<'a> Builder<'a> {
-    fn new(sink: &'a Sink, sag: f64, lines: EdgeLines, reader: FaceReader<'a>) -> Self {
+    fn new(
+        sink: &'a Sink,
+        sag: f64,
+        lines: EdgeLines,
+        reader: FaceReader<'a>,
+        room: usize,
+    ) -> Self {
         Builder {
             next: 0,
             json: Json::new(sink),
@@ -539,7 +577,49 @@ impl<'a> Builder<'a> {
             lines,
             reader,
             faces: [0; 2],
+            room,
+            short: false,
         }
+    }
+
+    /// Whether there is no room for more. Whatever a file can ask for many times over
+    /// asks here first: a part in an assembly, a body, a face, a boundary.
+    fn full(&mut self) -> bool {
+        self.short |= self.room == 0;
+        self.room == 0
+    }
+
+    /// Whether `n` more things of so many bytes fit, which are then spent.
+    fn fits(&mut self, n: usize, bytes: usize) -> bool {
+        let bytes = bytes.saturating_mul(n);
+        let fits = bytes <= self.room;
+        self.short |= !fits;
+        if fits {
+            self.room -= bytes;
+        }
+        fits
+    }
+
+    fn spend(&mut self, n: usize, bytes: usize) {
+        self.room = self.room.saturating_sub(bytes.saturating_mul(n));
+    }
+
+    /// Draw the item `id`.
+    fn draw(
+        &mut self,
+        id: u32,
+        kind: u32,
+        d: impl IntoIterator<Item = f32>,
+        tri: impl IntoIterator<Item = u32>,
+    ) {
+        let numbers = self.geom.push(id, kind, d, tri);
+        self.spend(numbers, 4);
+    }
+
+    /// Light `ids` up with `key`.
+    fn light(&mut self, key: EntityKey, ids: &[u32]) {
+        self.spend(ids.len(), 4);
+        self.hl_ids.entry(key).or_default().extend(ids);
     }
 
     fn next(&mut self) -> u32 {
@@ -565,13 +645,14 @@ impl<'a> Builder<'a> {
             self.listed.resize(i + 1, false);
         }
         self.listed[i] = true;
-        self.json.value(&Node {
+        let bytes = self.json.value(&Node {
             id: Some(id),
             kind,
             label,
             meta,
             children,
         });
+        self.spend(bytes, READ);
         id
     }
 
@@ -580,6 +661,7 @@ impl<'a> Builder<'a> {
     }
 
     fn group(&mut self, label: &str, children: Vec<i64>) -> i64 {
+        self.spend(children.len(), 8);
         self.groups.push(Node {
             id: None,
             kind: "Group",
@@ -619,27 +701,42 @@ impl<'a> Builder<'a> {
     ) -> u32 {
         let key = def.key();
         let cyclic = visited.contains(&key);
+        // Every level takes some of the stack, which is small.
+        let deep = visited.len() >= DEEP;
+        self.short |= deep;
         visited.push(key);
 
         let node_id = self.next();
         let mut children = Vec::new();
-        if !cyclic {
+        if !cyclic && !deep {
             // this definition's own b-rep, baked to `world`
             let mut imap = HashMap::new();
             for solid in def.solids() {
+                if self.full() {
+                    break;
+                }
                 emitted.insert(solid.key());
                 children.push(i64::from(self.solid_node(&solid, world, &mut imap)));
             }
             for sm in def.surface_models() {
+                if self.full() {
+                    break;
+                }
                 emitted.insert(sm.key());
                 children.push(i64::from(self.surface_model_node(&sm, world, &mut imap)));
             }
             for set in def.geometric_sets() {
+                if self.full() {
+                    break;
+                }
                 emitted.insert(set.key());
                 children.push(i64::from(self.set_node(&set, world, &mut imap)));
             }
             // placed children (occurrences carry the transform)
             for occ in def.occurrences() {
+                if self.full() {
+                    break;
+                }
                 if let Some(child) = occ.definition() {
                     let tf = occ.transform();
                     let local = tf.as_ref().and_then(|t| t.matrix()).unwrap_or(IDENTITY);
@@ -690,6 +787,9 @@ impl<'a> Builder<'a> {
         let mut face_count = 0u32;
         let mut solid_edge_ids: Vec<u32> = Vec::new();
         for face in solid.faces() {
+            if self.full() {
+                break;
+            }
             face_count += 1;
             let (fid, edge_ids) = self.face_node(&face, world, imap);
             solid_edge_ids.extend(&edge_ids);
@@ -702,6 +802,9 @@ impl<'a> Builder<'a> {
         for (i, (cavity, _)) in voids.into_iter().enumerate() {
             let mut cavity_faces = Vec::new();
             for face in cavity.faces() {
+                if self.full() {
+                    break;
+                }
                 face_count += 1;
                 let (fid, edge_ids) = self.face_node(&face, world, imap);
                 solid_edge_ids.extend(&edge_ids);
@@ -709,10 +812,7 @@ impl<'a> Builder<'a> {
             }
             faces.push(self.group(&format!("Void {}", i + 1), cavity_faces));
         }
-        self.hl_ids
-            .entry(solid.key())
-            .or_default()
-            .extend(solid_edge_ids);
+        self.light(solid.key(), &solid_edge_ids);
         let mut meta = Vec::new();
         if !solid.name().is_empty() {
             meta.push(kv("name", solid.name()));
@@ -756,6 +856,9 @@ impl<'a> Builder<'a> {
             }
             let mut faces = Vec::new();
             for face in shell.faces() {
+                if self.full() {
+                    break;
+                }
                 face_count += 1;
                 let (fid, ids) = self.face_node(&face, world, imap);
                 edge_ids.extend(&ids);
@@ -768,7 +871,7 @@ impl<'a> Builder<'a> {
                 children.push(self.group(&format!("Shell {} ({kind})", i + 1), faces));
             }
         }
-        self.hl_ids.entry(sm.key()).or_default().extend(edge_ids);
+        self.light(sm.key(), &edge_ids);
         let mut meta = Vec::new();
         if !sm.name().is_empty() {
             meta.push(kv("name", sm.name()));
@@ -805,6 +908,9 @@ impl<'a> Builder<'a> {
         let mut children = Vec::new();
         let mut drawn: Vec<u32> = Vec::new();
         for element in set.elements() {
+            if self.full() {
+                break;
+            }
             match element {
                 SetElement::Curve(curve) => {
                     let cid = self.imap_id(imap, curve.key());
@@ -820,7 +926,7 @@ impl<'a> Builder<'a> {
                                     nc.degree,
                                     self.sag,
                                 );
-                                self.geom.push(cid, LINE, flatten_world(&pts, world), []);
+                                self.draw(cid, LINE, flatten_world(&pts, world), []);
                             }
                             None => meta.push(kv("drawn", "no (unbounded or unsupported)")),
                         }
@@ -839,8 +945,7 @@ impl<'a> Builder<'a> {
                 SetElement::Point(point) => {
                     let pid = self.imap_id(imap, point.key());
                     if !self.built(pid) {
-                        self.geom
-                            .push(pid, POINT, apply(world, point.xyz()).map(|c| c as f32), []);
+                        self.draw(pid, POINT, apply(world, point.xyz()).map(|c| c as f32), []);
                         let [x, y, z] = point.xyz();
                         let mut meta = vec![kv("coords", &format!("{x}, {y}, {z}"))];
                         if let Some(c) = point.color() {
@@ -860,7 +965,7 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
-        self.hl_ids.entry(set.key()).or_default().extend(drawn);
+        self.light(set.key(), &drawn);
         let mut meta = Vec::new();
         if !set.name().is_empty() {
             meta.push(kv("name", set.name()));
@@ -892,11 +997,16 @@ impl<'a> Builder<'a> {
             // already listed in this instance
             let mut ids = vec![fid];
             for bound in face.bounds() {
+                if self.full() {
+                    break;
+                }
+                let before = ids.len();
                 ids.extend(
                     bound
                         .oriented_edges()
                         .filter_map(|(e, _)| imap.get(&e.key())),
                 );
+                self.spend(ids.len() - before, 4);
             }
             return (fid, ids);
         }
@@ -919,6 +1029,9 @@ impl<'a> Builder<'a> {
         // An unfilled face's own id has nothing drawn under it.
         let mut drawn = vec![fid];
         for bound in face.bounds() {
+            if self.full() {
+                break;
+            }
             let bid = self.imap_id(imap, bound.key());
             let mut edges = Vec::new();
             for (edge, _fwd) in bound.oriented_edges() {
@@ -942,13 +1055,12 @@ impl<'a> Builder<'a> {
                     let (p, n) = (apply(world, *p), apply_dir(world, *n));
                     [p[0], p[1], p[2], n[0], n[1], n[2]].map(|c| c as f32)
                 });
-                self.geom
-                    .push(fid, FACE, vertices, m.tri.iter().flatten().copied());
+                self.draw(fid, FACE, vertices, m.tri.iter().flatten().copied());
             }
             Err(why) => fmeta.push(kv("filled", &format!("no ({why})"))),
         }
         // a feature referencing this face highlights the face and its edges
-        self.hl_ids.entry(face.key()).or_default().extend(&drawn);
+        self.light(face.key(), &drawn);
         let node = self.put(fid, "Face", format!("Face ({sk})"), fmeta, bounds);
         (node, drawn)
     }
@@ -966,8 +1078,7 @@ impl<'a> Builder<'a> {
         }
         self.hl_ids.entry(edge.key()).or_default().push(eid);
         let (d, fallback) = sample_edge(edge, self.lines.get(&edge.key()), world);
-        self.geom
-            .push(eid, if fallback { FALLBACK } else { LINE }, d, []);
+        self.draw(eid, if fallback { FALLBACK } else { LINE }, d, []);
         let curve = edge.curve();
         let cname = kind_name(&format!("{:?}", curve.kind()));
         let mut meta = vec![kv("curve", &cname)];
@@ -1006,8 +1117,7 @@ impl<'a> Builder<'a> {
             // A feature may reference the cartesian point directly; map it to the
             // vertex's rendered point so such references still highlight.
             self.hl_ids.entry(p.key()).or_default().push(vid);
-            self.geom
-                .push(vid, POINT, apply(world, p.xyz()).map(|c| c as f32), []);
+            self.draw(vid, POINT, apply(world, p.xyz()).map(|c| c as f32), []);
             let [x, y, z] = p.xyz();
             meta.push(kv("coords", &format!("{x}, {y}, {z}")));
         }
@@ -1156,6 +1266,7 @@ fn fg_key(g: &FeatureGeometry<'_>) -> Option<EntityKey> {
 /// the feature is one we listed, and inherit its highlight ids; otherwise just
 /// name it.
 fn apply_feature_ref(
+    b: &mut Builder<'_>,
     meta: &mut Vec<[String; 2]>,
     hl: &mut Vec<u32>,
     feat_map: &HashMap<EntityKey, (u32, Vec<u32>)>,
@@ -1167,7 +1278,9 @@ fn apply_feature_ref(
                 "applies to",
                 &format!("Feature #{node_id}: {}", feature_label(f)),
             ));
-            hl.extend(fhl);
+            if b.fits(fhl.len(), ID) {
+                hl.extend(fhl);
+            }
         }
         None => meta.push(kv("applies to", &feature_label(f))),
     }
@@ -1243,15 +1356,19 @@ fn flatten_world(pts: &[[f64; 3]], world: &Mat) -> Vec<f32> {
 /// without a usable curve is missing.
 type EdgeLines = HashMap<EntityKey, Vec<P3>>;
 
-fn edge_lines(curves: HashMap<EntityKey, NurbsCurve>, sag: f64) -> EdgeLines {
-    curves
-        .into_iter()
-        .map(|(key, c)| {
-            let line = tessellate_nurbs(&c.control_points, &c.weights, &c.knots, c.degree, sag);
-            (key, line)
-        })
-        .filter(|(_, line)| line.len() >= 2)
-        .collect()
+fn edge_lines(curves: Vec<(EntityKey, NurbsCurve)>, sag: f64, room: &mut usize) -> EdgeLines {
+    let mut lines = HashMap::new();
+    for (key, c) in curves {
+        let line = tessellate_nurbs(&c.control_points, &c.weights, &c.knots, c.degree, sag);
+        *room = room.saturating_sub(size_of_val(&line[..]));
+        if *room == 0 {
+            break;
+        }
+        if line.len() >= 2 {
+            lines.insert(key, line);
+        }
+    }
+    lines
 }
 
 /// A gap in a boundary is refused past this part of the boundary's size.
@@ -1368,6 +1485,7 @@ fn face_loops(
     round: bool,
 ) -> Result<Vec<Vec<P3>>, &'static str> {
     let mut out = Vec::new();
+    let mut many = 0;
     for bound in face.bounds() {
         if let Some(v) = bound.vertex() {
             out.push(vec![v
@@ -1380,10 +1498,13 @@ fn face_loops(
         let mut lp: Vec<P3> = Vec::new();
         let mut gap = 0.0f64;
         for (edge, way) in &edges {
-            let mut line = lines
-                .get(&edge.key())
-                .ok_or("edge without a curve")?
-                .clone();
+            let line = lines.get(&edge.key()).ok_or("edge without a curve")?;
+            // An edge listed over and over.
+            many += line.len();
+            if many > tess::MOST {
+                return Err(tess::Unfilled::Vast.reason());
+            }
+            let mut line = line.clone();
             if edges.len() > 1 {
                 if let Some(at) = closed_at(edge) {
                     let off;
@@ -1465,9 +1586,11 @@ const CURVE_MAX_DEGREE: usize = 25; // step-io's to_nurbs gives degrees 1–25
 
 /// Every edge's curve as a NURBS, by edge, and the diagonal of the box around
 /// every curve's control points, which holds every curve drawn (0 when there
-/// are none).
-fn edge_curves(scene: &Scene<'_>) -> (HashMap<EntityKey, NurbsCurve>, f64) {
-    let mut curves = HashMap::new();
+/// are none). Thousands of edges may lie on one long curve: when the curves alone
+/// take all the `room`, none is left.
+fn edge_curves(scene: &Scene<'_>, room: &mut usize) -> (Vec<(EntityKey, NurbsCurve)>, f64) {
+    let mut curves = Vec::new();
+    let mut left = *room;
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut add = |pts: &[[f64; 3]]| {
@@ -1483,7 +1606,13 @@ fn edge_curves(scene: &Scene<'_>) -> (HashMap<EntityKey, NurbsCurve>, f64) {
     for edge in scene.all_edges() {
         if let Some(nc) = edge.to_nurbs() {
             add(&nc.control_points);
-            curves.insert(edge.key(), nc);
+            // Each point with its weight and knot, 40 bytes.
+            left = left.saturating_sub(nc.control_points.len().saturating_mul(40));
+            if left == 0 {
+                *room = 0;
+                break;
+            }
+            curves.push((edge.key(), nc));
         }
     }
     for set in scene.all_geometric_sets() {
@@ -1560,7 +1689,8 @@ fn subdivide_curve<F: Fn(f64) -> [f64; 3]>(
     sag: f64,
     out: &mut Vec<[f64; 3]>,
 ) {
-    if depth >= CURVE_MAX_DEPTH {
+    // Past that many points a curve goes on with one a span.
+    if depth >= CURVE_MAX_DEPTH || out.len() > tess::MOST {
         return;
     }
     let m = 0.5 * (a + b);
@@ -1681,9 +1811,10 @@ mod tests {
     /// Every face of the model: its surface's name and its triangles.
     fn faces(model: &model::StepModel) -> Vec<(String, Result<FaceMesh, &'static str>)> {
         let scene = model.scene();
-        let (curves, size) = edge_curves(&scene);
+        let mut room = ROOM;
+        let (curves, size) = edge_curves(&scene, &mut room);
         let sag = CURVE_SAG * size;
-        let lines = edge_lines(curves, sag);
+        let lines = edge_lines(curves, sag, &mut room);
         let reader = FaceReader::new(&scene, sag);
         let one = |f: Face<'_>| {
             let kind = kind_name(&format!("{:?}", f.surface().kind()));
@@ -1801,6 +1932,24 @@ END-ISO-10303-21;
         // Pi (r1 + r2) times the slant, less the circles' chords.
         let want = 6.0 * std::f64::consts::PI;
         assert!((area - want).abs() < 1e-3 * want, "{area}");
+    }
+
+    /// A loop may list one edge any number of times: a few bytes for all its points.
+    #[test]
+    fn edge_listed_over_and_over() {
+        let text = CONE.replace(
+            "(#19,#20,#21,#22)",
+            &format!("({}#19)", "#19,".repeat(40_000)),
+        );
+        let (model, _) = step_io::read(text.as_bytes()).expect("it reads");
+        let faces = faces(&model);
+        let [(_, mesh)] = faces.as_slice() else {
+            panic!("{} faces", faces.len());
+        };
+        assert_eq!(
+            mesh.as_ref().err(),
+            Some(&"surface far larger than the model")
+        );
     }
 
     /// One circle on a sphere bounds a cap and the rest: the flags tell which.

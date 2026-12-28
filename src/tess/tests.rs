@@ -1445,3 +1445,27 @@ fn bridges_on_vast_rings() {
         assert!((area(&m) - 0.91).abs() < 1e-2, "{r}: {}", area(&m));
     }
 }
+
+/// Everything a face makes is bounded where it is made: nothing later would tell, since
+/// a face too large is refused in the end anyway.
+#[test]
+fn refuses_what_multiplies() {
+    // A comb of `n` points, its teeth reaching from 0.1 to 0.9.
+    let raw = |n: u32| -> Vec<Raw> {
+        let tooth = |i: u32| {
+            let (a, h) = (
+                f64::from(i) / f64::from(n),
+                if i.is_multiple_of(2) { 0.1 } else { 0.9 },
+            );
+            (a, h, [a, h, 0.0])
+        };
+        (1..n)
+            .map(|i| Raw::new(tooth(i - 1), tooth(i), 0))
+            .collect()
+    };
+    let places: Vec<f64> = (0..=100).map(|i| f64::from(i) / 100.0).collect();
+    // Every tooth passes eighty rows.
+    let many = cut_at_rows(&raw(100_000), &places, false);
+    assert_eq!(many.err(), Some(Unfilled::Vast));
+    assert!(cut_at_rows(&raw(1000), &places, false).is_ok());
+}
