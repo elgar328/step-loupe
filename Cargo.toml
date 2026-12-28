@@ -17,3 +17,6 @@ serde_json = "1"
 [profile.release]
 opt-level = "s"
 lto = true
+
+[profile.release.package.step-loupe]
+opt-level = 3
