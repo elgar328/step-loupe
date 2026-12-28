@@ -545,6 +545,7 @@ function resize() {
   aspect = w / h;
   updateProjection();
   // Line widths are in CSS pixels, the same at any device pixel ratio.
+  // A placed material shares the values of the one it is made from.
   for (const m of [M.edges, M.hiBack, M.hiLine, M.fallback]) m.resolution.set(w, h);
 }
 function updateProjection() {
@@ -588,11 +589,49 @@ const EDGE_RGB = [0.80, 0.83, 0.88], WIRE_RGB = [0.95, 0.68, 0.33];
 // those to show, and most of what is drawn, so they do without, which draws a large model
 // some three times faster. What cuts the ends round must go with them: it would eat into
 // the corners.
-const EDGE_SEGMENT = [2, 4, 3, 4, 5, 3];
+const SEGMENT = [0, 2, 1, 2, 3, 1, 2, 4, 3, 4, 5, 3, 4, 6, 5, 6, 7, 5], EDGE_SEGMENT = SEGMENT.slice(6, 12);
 M.edges.fragmentShader = swapped(M.edges.fragmentShader, 'if ( len2 > 1.0 ) discard;', '');
 function swapped(shader, from, to) {
   if (!shader.includes(from)) throw new Error(`the line shader has no "${from}"`);
   return shader.replaceAll(from, to);
+}
+
+// A repeated part is drawn from one copy, at all its places in one call. For faces and
+// points three.js does that itself. Its wide lines are instances already, one to a
+// segment, so theirs come from a texture instead: two texels to a segment, its ends. A
+// vertex finds its segment, and its corner of it, by its number.
+// An end's fourth value is its dash distance, or for a coloured line 1 on a wireframe.
+const PLACED = new Map();
+const cornersOf = (material) => (material === M.edges ? EDGE_SEGMENT : SEGMENT);
+for (const k of ['edges', 'hiBack', 'hiLine', 'fallback']) {
+  const m = M[k].clone();
+  // Values set on the one hold for the other.
+  m.uniforms = { ...M[k].uniforms, segments: { value: null } };
+  const corners = cornersOf(M[k]);
+  const swap = (from, to) => { m.vertexShader = swapped(m.vertexShader, from, to); };
+  for (const a of ['vec3 instanceStart', 'vec3 instanceEnd', 'vec3 instanceColorStart', 'vec3 instanceColorEnd', 'float instanceDistanceStart', 'float instanceDistanceEnd']) {
+    swap(`attribute ${a};`, '');
+  }
+  const rgb = (c) => `vec3( ${c.map((x) => x.toFixed(2)).join(', ')} )`;
+  swap('( position.y < 0.5 ) ? instanceColorStart : instanceColorEnd', `mix( ${rgb(EDGE_RGB)}, ${rgb(WIRE_RGB)}, segmentEnd( 0 ).w )`);
+  swap('instanceDistanceStart', 'segmentEnd( 0 ).w');
+  swap('instanceDistanceEnd', 'segmentEnd( 1 ).w');
+  swap('vec4( instanceStart, 1.0 )', 'instanceMatrix * vec4( segmentEnd( 0 ).xyz, 1.0 )');
+  swap('vec4( instanceEnd, 1.0 )', 'instanceMatrix * vec4( segmentEnd( 1 ).xyz, 1.0 )');
+  swap(' position.', ' corner.');
+  swap('vUv = uv;', 'vUv = vec2( corner.x, c < 2 ? 2.0 : c < 4 ? 1.0 : c < 6 ? - 1.0 : - 2.0 );');
+  swap('void main() {', `
+    uniform highp sampler2D segments;
+    const int CORNERS[ ${corners.length} ] = int[]( ${corners.join(', ')} );
+    vec4 segmentEnd( int i ) {
+      int k = gl_VertexID / ${corners.length} * 2 + i, w = textureSize( segments, 0 ).x;
+      return texelFetch( segments, ivec2( k % w, k / w ), 0 );
+    }
+    void main() {
+      // The corners of LineSegmentsGeometry.
+      int c = CORNERS[ gl_VertexID % ${corners.length} ];
+      vec2 corner = vec2( c % 2 == 0 ? - 1.0 : 1.0, 2 - c / 2 );`);
+  PLACED.set(M[k], m);
 }
 resize(); // now that M exists, size renderer + line-material resolution
 // Draw order: faces, then the lines on them: edges, highlighted edges (hidden, then
@@ -602,29 +641,31 @@ const ORDER = { face: -2, hiFace: -1, edges: 0, hiBack: 0.5, hiLine: 1, fallback
 
 // ---- state ----
 let HLMAP = {};         // node id -> extra render ids to highlight (features/PMI)
-// Render id -> where it is drawn. All edges share one line object and all
-// vertices one points object, and all faces one mesh, so a frame is a few draw
-// calls however large the file: an edge is a run of segments ({ start, count }, in
-// segments), a vertex one point ({ start }), a face a run of triangles ({ start,
+// What is drawn, in bodies: the first holds all that stands in the model once, each
+// other one a repeated part, in its own frame, with its places. A body's edges are one
+// line object, its vertices one points object and its faces one mesh, so a frame is a few
+// draw calls for each part that repeats, however large the file.
+let bodies = [];
+// Render id -> its body, and where in it: an edge is a run of segments ({ start, count },
+// in segments), a vertex one point ({ start }), a face a run of triangles ({ start,
 // count }, in triangles), a display mesh its own object ({ obj }).
 let ranges = new Map();
-let edgeSegs = new Float32Array(0);  // merged edge segments, 6 floats each
-let vertexPts = new Float32Array(0); // merged vertex points, 3 floats each
-let faceMesh = null;    // the merged faces, or null when none is filled
+// Component node id -> the repeated part it holds and which of its places it is:
+// { body, at }. Every place lists the same nodes, so a node there means nothing without it.
+let places = new Map();
 let faceCount = [0, 0]; // the file's faces, and how many of them are filled
 let faceMode = ['clear', 'off'].find((m) => m === stored(FACES_KEY)) || 'shaded';
 // The highlight: copies of the selected edges/vertices/faces drawn over the base,
 // and the meshes switched to the highlight material.
-let hiNode = null, hiObjs = [], hiMeshes = [];
+let hiNode = null, hiPlace = null, hiObjs = [], hiMeshes = [];
 
 function clearScene() {
   clearHighlight(); // first: it shares buffers with what goes next
   scene.remove(root);
-  root.traverse(o => { o.geometry?.dispose(); });
+  root.traverse(dispose);
   root = new THREE.Group(); scene.add(root);
-  ranges.clear();
-  edgeSegs = new Float32Array(0); vertexPts = new Float32Array(0);
-  faceMesh = null; faceCount = [0, 0];
+  ranges.clear(); places.clear();
+  bodies = []; faceCount = [0, 0];
   showFaces();
   document.getElementById('cut').hidden = true;
   fitCamera(NO_FIT);
@@ -640,12 +681,12 @@ function showFaces() {
   for (const m of [M.face, M.hiFace]) m.depthWrite = !clear;
   // three.js draws see-through things after all solid ones, whatever their order.
   // Over see-through faces, the highlight has to count as one of them.
-  for (const m of [M.face, M.hiFace, M.hiBack, M.hiLine, M.hiPt]) {
+  for (const m of [M.face, M.hiFace, M.hiBack, M.hiLine, M.hiPt, PLACED.get(M.hiBack), PLACED.get(M.hiLine)]) {
     if (m.transparent !== clear) { m.transparent = clear; m.needsUpdate = true; }
   }
   M.hiPt.depthTest = M.hiPt.depthWrite = !on;
-  if (faceMesh) faceMesh.visible = on;
-  for (const o of hiObjs) if (o.material === M.hiFace || o.material === M.hiBack) o.visible = on;
+  for (const b of bodies) if (b.mesh) b.mesh.visible = on;
+  for (const o of hiObjs) if ([M.hiFace, M.hiBack, PLACED.get(M.hiBack)].includes(o.material)) o.visible = on;
   const [all, filled] = faceCount, note = document.getElementById('unfilled');
   note.hidden = !on || filled === all;
   note.textContent = `${num(all - filled)} of ${num(all)} ${all === 1 ? 'face' : 'faces'} not filled`;
@@ -653,142 +694,224 @@ function showFaces() {
   dimRest(hiMeshes.length > 0 || hiObjs.some((o) => o.visible));
 }
 
-// A polyline's points as segment pairs, written into `out` from segment `at`.
-function putSegments(out, at, d) {
-  const n = d.length / 3 - 1;
-  for (let i = 0; i < n; i++) {
-    const o = (at + i) * 6, k = i * 3;
-    for (let c = 0; c < 6; c++) out[o + c] = d[k + c];
-  }
-}
-
 // Kinds of geometry the reader sends; a fallback is a straight segment
 // standing in for an edge whose curve could not be sampled.
-const KIND = { line: 0, fallback: 1, point: 2, mesh: 3, face: 4 };
+const KIND = { line: 0, fallback: 1, point: 2, mesh: 3, face: 4, body: 5, place: 6 };
 
 // The reader's geometry comes in runs of [rows, d, tri], in the order it was made:
 // each item is four numbers in `rows` (node id, kind, its floats in `d`, its indices
-// in `tri`). Calls fn(id, kind, d, tri) for each item, with views of its values.
+// in `tri`). Calls fn(id, kind, d, tri, body) for each item, with views of its values
+// and the number of the repeated part it belongs to, or 0.
 function eachGeom(geom, fn) {
+  let body = 0;
   for (const [rows, d, tri] of geom) {
     let at = 0, ti = 0;
     for (let r = 0; r < rows.length; r += 4) {
       const nd = rows[r + 2], nt = rows[r + 3];
-      fn(rows[r], rows[r + 1], d.subarray(at, at + nd), tri.subarray(ti, ti + nt));
+      if (rows[r + 1] === KIND.body) body = rows[r];
+      else fn(rows[r], rows[r + 1], d.subarray(at, at + nd), tri.subarray(ti, ti + nt), body);
       at += nd; ti += nt;
     }
   }
 }
 
+// Draw `obj` at each of `matrices`, 16 numbers apiece, in one call.
+function atPlaces(obj, matrices) {
+  return Object.assign(obj, {
+    isInstancedMesh: true, instanceMatrix: new THREE.InstancedBufferAttribute(matrices, 16),
+    instanceColor: null, count: matrices.length / 16, frustumCulled: false,
+  });
+}
+// A placed body's lines: `n` segments of `ends`, eight numbers each, whose length is what
+// segmentArray gives.
+function placedLines(ends, n, material, matrices) {
+  const geo = new THREE.BufferGeometry();
+  geo.setDrawRange(0, n * cornersOf(material).length);
+  const w = textureWidth(n), texture = new THREE.DataTexture(ends, w, ends.length / 4 / w, THREE.RGBAFormat, THREE.FloatType);
+  texture.needsUpdate = true;
+  const m = PLACED.get(material);
+  const obj = atPlaces(new THREE.Mesh(geo, m), matrices);
+  obj.userData.texture = texture;
+  obj.onBeforeRender = () => { m.uniforms.segments.value = texture; m.uniformsNeedUpdate = true; };
+  return obj;
+}
+const textureWidth = (n) => Math.max(1, Math.ceil(Math.sqrt(n * 2)));
+const segmentArray = (n) => { const w = textureWidth(n); return new Float32Array(Math.ceil(n * 2 / w) * w * 4); };
+
+function dispose(o) {
+  o.geometry?.dispose();
+  if (o.userData.texture) {
+    o.userData.texture.dispose();
+    o.material.uniforms.segments.value = null; // the last one drawn would stay in memory
+  }
+  if (o.isInstancedMesh) o.dispatchEvent({ type: 'dispose' });
+}
+
 // `wire` holds the render ids of wireframe curves and points (geometric sets:
 // PMI lettering, sketches), drawn apart from the b-rep edges.
 function buildObjects(geom, wire) {
-  const box = new THREE.Box3();
-  const points = [];   // every drawn position, for the camera fit
   const segCount = d => Math.max(0, d.length / 3 - 1);
-  let nSeg = 0, nFall = 0, nPt = 0, nVert = 0, nTri = 0;
-  eachGeom(geom, (id, kind, d, tri) => {
-    if (kind === KIND.line) nSeg += segCount(d);
-    else if (kind === KIND.fallback) nFall += segCount(d);
-    else if (kind === KIND.point) nPt++;
-    else if (kind === KIND.face) { nVert += d.length / 6; nTri += tri.length / 3; }
+  const counts = [];
+  const countOf = (b) => counts[b] ||= { seg: 0, fall: 0, pt: 0, vert: 0, tri: 0, place: 0 };
+  countOf(0);
+  eachGeom(geom, (id, kind, d, tri, b) => {
+    const n = countOf(b);
+    if (kind === KIND.line) n.seg += segCount(d);
+    else if (kind === KIND.fallback) n.fall += segCount(d);
+    else if (kind === KIND.point) n.pt++;
+    else if (kind === KIND.face) { n.vert += d.length / 6; n.tri += tri.length / 3; }
+    else if (kind === KIND.place) countOf(tri[0]).place++;
   });
-  const segs = new Float32Array(nSeg * 6), fall = new Float32Array(nFall * 6);
-  const segColors = new Float32Array(nSeg * 6);
-  const fallDist = new Float32Array(nFall * 2), pts = new Float32Array(nPt * 3);
-  // Normals as signed bytes, four to a vertex to keep them aligned.
-  const facePos = new Float32Array(nVert * 3), faceNor = new Int8Array(nVert * 4);
-  const faceTri = new Uint32Array(nTri * 3);
-  let s = 0, f = 0, p = 0, v = 0, t = 0;
-  eachGeom(geom, (id, kind, d, tri) => {
-    if (kind === KIND.line || kind === KIND.fallback) {
-      const n = segCount(d);
-      if (kind === KIND.fallback) {
-        // Dash distances restart at each edge, as LineSegments2.computeLineDistances
-        // does for one edge.
-        putSegments(fall, f, d);
-        for (let i = 0; i < n; i++) {
-          const o = (f + i) * 6, j = (f + i) * 2;
-          const dx = fall[o + 3] - fall[o], dy = fall[o + 4] - fall[o + 1], dz = fall[o + 5] - fall[o + 2];
-          fallDist[j] = i === 0 ? 0 : fallDist[j - 1];
-          fallDist[j + 1] = fallDist[j] + Math.sqrt(dx * dx + dy * dy + dz * dz);
-        }
-        ranges.set(id, { type: 'line', fallback: true });
-        f += n;
-      } else {
-        putSegments(segs, s, d);
-        const rgb = wire.has(id) ? WIRE_RGB : EDGE_RGB;
-        for (let i = s * 2; i < (s + n) * 2; i++) segColors.set(rgb, i * 3);
-        ranges.set(id, { type: 'line', start: s, count: n });
-        s += n;
+  if (counts.length > 1 && !renderer.capabilities.isWebGL2) throw new Error('this browser has no WebGL 2');
+  bodies = counts.map((n, b) => ({
+    n, wide: b ? 8 : 6, // numbers to a segment
+    segs: b ? segmentArray(n.seg) : new Float32Array(n.seg * 6), colors: b ? null : new Float32Array(n.seg * 6),
+    fall: b ? segmentArray(n.fall) : new Float32Array(n.fall * 6), dist: b ? null : new Float32Array(n.fall * 2),
+    // Normals as signed bytes, four to a vertex to keep them aligned.
+    pts: new Float32Array(n.pt * 3), pos: new Float32Array(n.vert * 3), nor: new Int8Array(n.vert * 4), tri: new Uint32Array(n.tri * 3),
+    matrices: b ? new Float32Array(n.place * 16) : new THREE.Matrix4().toArray(new Float32Array(16)),
+    s: 0, f: 0, p: 0, v: 0, t: 0, at: 0, mesh: null, points: [],
+  }));
+  eachGeom(geom, (id, kind, d, tri, k) => {
+    const b = bodies[k];
+    if (kind === KIND.line) {
+      const n = segCount(d), w = b.wide, isWire = wire.has(id);
+      for (let i = 0; i < n; i++) {
+        const o = (b.s + i) * w;
+        for (let c = 0; c < 3; c++) { b.segs[o + c] = d[i * 3 + c]; b.segs[o + w / 2 + c] = d[i * 3 + 3 + c]; }
+        if (k) b.segs[o + 3] = isWire ? 1 : 0;
+        else for (let c = 0; c < 6; c++) b.colors[o + c] = (isWire ? WIRE_RGB : EDGE_RGB)[c % 3];
       }
+      ranges.set(id, { type: 'line', body: k, start: b.s, count: n });
+      b.s += n;
+    } else if (kind === KIND.fallback) {
+      const n = segCount(d), w = b.wide;
+      // Dash distances restart at each edge, as LineSegments2.computeLineDistances
+      // does for one edge.
+      let far = 0;
+      for (let i = 0; i < n; i++) {
+        const o = (b.f + i) * w, near = far;
+        for (let c = 0; c < 3; c++) { b.fall[o + c] = d[i * 3 + c]; b.fall[o + w / 2 + c] = d[i * 3 + 3 + c]; }
+        far += Math.hypot(d[i * 3 + 3] - d[i * 3], d[i * 3 + 4] - d[i * 3 + 1], d[i * 3 + 5] - d[i * 3 + 2]);
+        if (k) { b.fall[o + 3] = near; b.fall[o + 7] = far; } else { b.dist[(b.f + i) * 2] = near; b.dist[(b.f + i) * 2 + 1] = far; }
+      }
+      ranges.set(id, { type: 'line', body: k, fallback: true });
+      b.f += n;
     } else if (kind === KIND.point) {
-      pts.set(d, p * 3);
-      ranges.set(id, { type: 'point', start: p });
-      p++;
+      b.pts.set(d, b.p * 3);
+      ranges.set(id, { type: 'point', body: k, start: b.p++ });
     } else if (kind === KIND.face) {
-      ranges.set(id, { type: 'face', start: t / 3, count: tri.length / 3 });
-      for (let i = 0; i < tri.length; i++) faceTri[t++] = tri[i] + v;
-      for (let i = 0; i < d.length; i += 6, v++) {
+      ranges.set(id, { type: 'face', body: k, start: b.t / 3, count: tri.length / 3 });
+      for (let i = 0; i < tri.length; i++) b.tri[b.t++] = tri[i] + b.v;
+      for (let i = 0; i < d.length; i += 6, b.v++) {
         for (let c = 0; c < 3; c++) {
-          facePos[v * 3 + c] = d[i + c];
-          faceNor[v * 4 + c] = Math.round(d[i + 3 + c] * 127);
+          b.pos[b.v * 3 + c] = d[i + c];
+          b.nor[b.v * 4 + c] = Math.round(d[i + 3 + c] * 127);
         }
       }
+    } else if (kind === KIND.place) {
+      const b = bodies[tri[0]];
+      for (let c = 0; c < 12; c++) b.matrices[b.at * 16 + (c % 4) * 4 + (c >> 2)] = d[c];
+      b.matrices[b.at * 16 + 15] = 1;
+      places.set(id, { body: tri[0], at: b.at++ });
     } else if (kind === KIND.mesh) {
       // Meshes stay one object each: they are see-through, and three.js sorts
       // see-through objects far to near, which a merged mesh would lose.
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(d, 3));
-      points.push(d);
+      b.points.push({ d, step: 3 });
       if (tri.length) geo.setIndex(new THREE.BufferAttribute(tri, 1));
       geo.computeVertexNormals();
       const obj = new THREE.Mesh(geo, M.mesh);
-      geo.computeBoundingBox();
-      box.union(geo.boundingBox);
       root.add(obj);
-      ranges.set(id, { type: 'mesh', obj });
+      ranges.set(id, { type: 'mesh', body: k, obj });
     }
   });
-  const add = (obj, order) => {
-    obj.renderOrder = order;
-    obj.geometry.computeBoundingBox();
-    box.union(obj.geometry.boundingBox);
-    root.add(obj);
-  };
-  if (nTri) {
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(facePos, 3));
-    geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(faceNor, 4), 3, 0, true));
-    geo.setIndex(new THREE.BufferAttribute(faceTri, 1));
-    faceMesh = new THREE.Mesh(geo, M.face);
-    add(faceMesh, ORDER.face);
+  bodies.forEach((b, k) => {
+    const add = (obj, order) => {
+      obj.renderOrder = order;
+      root.add(obj);
+    };
+    if (b.n.tri) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(b.pos, 3));
+      geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(b.nor, 4), 3, 0, true));
+      geo.setIndex(new THREE.BufferAttribute(b.tri, 1));
+      b.mesh = new THREE.Mesh(geo, M.face);
+      add(k ? atPlaces(b.mesh, b.matrices) : b.mesh, ORDER.face);
+    }
+    if (b.n.seg) {
+      if (k) add(placedLines(b.segs, b.n.seg, M.edges, b.matrices), ORDER.edges);
+      else {
+        const geo = new LineSegmentsGeometry();
+        geo.setPositions(b.segs);
+        geo.setColors(b.colors);
+        geo.setIndex(EDGE_SEGMENT);
+        add(new LineSegments2(geo, M.edges), ORDER.edges);
+      }
+    }
+    if (b.n.fall) {
+      if (k) add(placedLines(b.fall, b.n.fall, M.fallback, b.matrices), ORDER.fallback);
+      else {
+        const geo = new LineSegmentsGeometry();
+        geo.setPositions(b.fall);
+        const dist = new THREE.InstancedInterleavedBuffer(b.dist, 2, 1);
+        geo.setAttribute('instanceDistanceStart', new THREE.InterleavedBufferAttribute(dist, 1, 0));
+        geo.setAttribute('instanceDistanceEnd', new THREE.InterleavedBufferAttribute(dist, 1, 1));
+        add(new LineSegments2(geo, M.fallback), ORDER.fallback);
+      }
+    }
+    // Vertices are drawn only when highlighted (M.hiPt), but count for the camera fit.
+    const step = b.wide / 2;
+    b.points.push({ d: b.pos, step: 3 }, { d: b.pts, step: 3 },
+      { d: b.segs.subarray(0, b.n.seg * b.wide), step }, { d: b.fall.subarray(0, b.n.fall * b.wide), step });
+    b.points = b.points.filter(({ d }) => d.length);
+    b.corners = corners(b.points);
+  });
+  const axes = [0, 1, 2].map((i) => new THREE.Vector3().setComponent(i, 1));
+  const max = reach(axes), min = reach(axes.map((a) => a.clone().negate()));
+  return new THREE.Box3(new THREE.Vector3(...min.map((x) => -x)), new THREE.Vector3(...max));
+}
+
+// The box round one body's points, in its own frame: [min, max].
+function corners(points) {
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const { d, step } of points) {
+    for (let i = 0; i < d.length; i += step) {
+      for (let c = 0; c < 3; c++) { const x = d[i + c]; if (x < lo[c]) lo[c] = x; if (x > hi[c]) hi[c] = x; }
+    }
   }
-  if (nSeg) {
-    const geo = new LineSegmentsGeometry();
-    geo.setPositions(segs);
-    geo.setColors(segColors);
-    geo.setIndex(EDGE_SEGMENT);
-    add(new LineSegments2(geo, M.edges), ORDER.edges);
+  return [lo, hi];
+}
+
+// How far what is drawn reaches along each of `dirs`: the most of its points' p·dir. A
+// place is gone through only for those along which its box reaches further than what was
+// found before it.
+function reach(dirs) {
+  const most = new Float64Array(dirs.length).fill(-Infinity);
+  for (const { matrices: m, points, corners: [lo, hi] } of bodies) {
+    if (!points.length) continue;
+    for (let o = 0; o < m.length; o += 16) {
+      const open = [];
+      dirs.forEach((dir, k) => {
+        // The direction in the body's own frame, and how far its origin lies along it.
+        const v = [0, 4, 8, 12].map((j) => m[o + j] * dir.x + m[o + j + 1] * dir.y + m[o + j + 2] * dir.z);
+        const bound = [0, 1, 2].reduce((sum, c) => sum + Math.max(v[c] * lo[c], v[c] * hi[c]), v[3]);
+        if (bound > most[k]) open.push([k, ...v]);
+      });
+      for (const [k, x, y, z, w] of open) {
+        let far = most[k] - w;
+        for (const { d, step } of points) {
+          for (let i = 0; i < d.length; i += step) {
+            const r = d[i] * x + d[i + 1] * y + d[i + 2] * z;
+            if (r > far) far = r;
+          }
+        }
+        most[k] = far + w;
+      }
+    }
   }
-  if (nFall) {
-    const geo = new LineSegmentsGeometry();
-    geo.setPositions(fall);
-    const dist = new THREE.InstancedInterleavedBuffer(fallDist, 2, 1);
-    geo.setAttribute('instanceDistanceStart', new THREE.InterleavedBufferAttribute(dist, 1, 0));
-    geo.setAttribute('instanceDistanceEnd', new THREE.InterleavedBufferAttribute(dist, 1, 1));
-    add(new LineSegments2(geo, M.fallback), ORDER.fallback);
-  }
-  if (nPt) {
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(pts, 3));
-    const obj = new THREE.Points(geo, M.pt);
-    add(obj, ORDER.pt);
-    obj.visible = false;   // vertices show only when highlighted (M.hiPt)
-  }
-  edgeSegs = segs; vertexPts = pts;
-  points.push(segs, fall, pts, facePos);
-  return { box, points };
+  return most;
 }
 
 // ---- up axis ----
@@ -802,8 +925,8 @@ const UP = {
   z: { up: new THREE.Vector3(0, 0, 1), forward: new THREE.Vector3(1, -1, 0.8) },
 };
 let upAxis = 'y';
-const NO_FIT = { box: new THREE.Box3(), points: [] };
-let lastFit = NO_FIT;
+const NO_FIT = new THREE.Box3();
+let lastFit = NO_FIT; // the box round all that is drawn
 const upParam = (new URLSearchParams(location.search).get('up') || '').toLowerCase() === 'z' ? 'z' : 'y';
 
 function newControls() {
@@ -852,7 +975,7 @@ function setFaces(mode) {
   showFaces();
 }
 function viewSize() {
-  return lastFit.box.isEmpty() ? 1 : lastFit.box.getSize(new THREE.Vector3()).length() || 1;
+  return lastFit.isEmpty() ? 1 : lastFit.getSize(new THREE.Vector3()).length() || 1;
 }
 function pressSeg(id, v) {
   for (const b of document.getElementById(id).children) b.setAttribute('aria-pressed', String(b.dataset.v === v));
@@ -875,9 +998,8 @@ document.addEventListener('pointerdown', (e) => {
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') openMenu(false); });
 
-function fitCamera(fit) {
-  lastFit = fit;
-  const { box, points } = fit;
+function fitCamera(box) {
+  lastFit = box;
   document.getElementById('vm-fit').disabled = box.isEmpty();
   if (box.isEmpty()) return;
   // Rotate around the AABB centre, and pull the camera in to the closest
@@ -893,18 +1015,15 @@ function fitCamera(fit) {
   const tanV = Math.tan((persp.fov * Math.PI / 180) / 2) * 0.9;
   const tanH = tanV * aspect;
 
-  let dist = 0, front = 0, half = 0;
-  for (const d of points) {
-    for (let i = 0; i < d.length; i += 3) {
-      const px = d[i] - c.x, py = d[i + 1] - c.y, pz = d[i + 2] - c.z;
-      const x = px * right.x + py * right.y + pz * right.z;
-      const y = px * up.x + py * up.y + pz * up.z;
-      const z = px * forward.x + py * forward.y + pz * forward.z;
-      dist = Math.max(dist, z + Math.abs(x) / tanH, z + Math.abs(y) / tanV);
-      half = Math.max(half, Math.abs(x) / (0.9 * aspect), Math.abs(y) / 0.9);
-      front = Math.max(front, z);
-    }
-  }
+  // Each is the furthest any point lies along some direction from the centre.
+  const along = (...dirs) => {
+    const far = reach(dirs);
+    return dirs.reduce((most, dir, i) => Math.max(most, far[i] - dir.dot(c)), 0);
+  };
+  const aside = (v, k) => [v.clone().multiplyScalar(k), v.clone().multiplyScalar(-k)];
+  const front = along(forward);
+  const half = along(...aside(right, 1 / (0.9 * aspect)), ...aside(up, 1 / 0.9));
+  let dist = along(...[...aside(right, 1 / tanH), ...aside(up, 1 / tanV)].map((v) => v.add(forward)));
   const size = box.getSize(new THREE.Vector3()).length() || 1;
   if (camera === ortho) {
     // Seen from a box's length away, so no point is behind the camera.
@@ -921,19 +1040,33 @@ function fitCamera(fit) {
   controls.update();
 }
 
-// gather geom ids inside a tree node subtree
-function collectIds(node, out) {
-  if (ranges.has(node.id)) out.add(node.id);
-  for (const c of (node.children || [])) collectIds(c, out);
+// The place a node stands at, coming from one at `place`: a component's own.
+const placeOf = (node, place) => (isPart(node) ? places.get(node.id) || null : place);
+const isPart = (node) => node.kind === 'Part' || node.kind === 'Component';
+
+// Gather what is drawn under a tree node at `place`: for each body its render ids, and
+// which of its places. Only a component holds several bodies, and it holds each whole, so
+// the ids are the same at all of them.
+function collect(node, place, out) {
+  const here = placeOf(node, place), own = isPart(node) && here;
+  const r = ranges.get(node.id);
+  if (r) lit(out, r.body).ids.add(node.id);
+  const again = own && out.has(own.body);
+  if (here) lit(out, here.body).at.add(here.at);
+  for (const c of (node.children || [])) if (!again || isPart(c)) collect(c, here, out);
+}
+function lit(out, body) {
+  if (!out.has(body)) out.set(body, { ids: new Set(), at: new Set() });
+  return out.get(body);
 }
 
-// Copy the given runs of `src` (in units of `size` numbers) into one array,
+// Copy the given runs of `src` (in units of `size` numbers) into one array, `out` or a new one,
 // merging runs that sit next to each other into one copy.
-function gatherRuns(src, runs, size) {
+function gatherRuns(src, runs, size, out) {
   runs.sort((a, b) => a[0] - b[0]);
   let total = 0;
   for (const [, n] of runs) total += n;
-  const out = new src.constructor(total * size);
+  out ||= new src.constructor(total * size);
   let at = 0;
   for (let i = 0; i < runs.length;) {
     let [start, n] = runs[i++];
@@ -944,62 +1077,66 @@ function gatherRuns(src, runs, size) {
   return out;
 }
 
-function selectNode(node) {
-  if (node === hiNode) return;
+function selectNode(node, place = null) {
+  if (node === hiNode && place === hiPlace) return;
   clearHighlight();
-  hiNode = node;
-  const ids = new Set(); collectIds(node, ids);
+  hiNode = node; hiPlace = place;
+  const out = new Map(); collect(node, place, out);
   // Features/PMI reference geometry indirectly; HLMAP lists the render ids to
-  // light up (the referenced faces & edges, with their lines / vertex points).
-  const hl = HLMAP[node.id] || [];
-  hl.forEach(i => ids.add(i));
-  const hlSet = new Set(hl);
+  // light up (the referenced faces & edges, with their lines / vertex points), in a
+  // repeated part at every place.
+  const hl = new Set(HLMAP[node.id]);
+  for (const id of hl) if (ranges.has(id)) lit(out, ranges.get(id).body).ids.add(id);
+  for (const [k, { ids, at }] of out) highlight(bodies[k], k > 0, ids, at, (id) => id === node.id || hl.has(id));
+  for (const o of hiObjs) root.add(o);
+  showFaces();
+}
+
+// Light up the things `ids` of one body: of a `placed` one at the places `at`, or at all
+// when there are none in it.
+function highlight(body, placed, ids, at, isPicked) {
   const segRuns = [], ptRuns = [], faceRuns = [];
   for (const id of ids) {
     const r = ranges.get(id);
-    if (!r || r.fallback) continue;        // fallback keeps its red dashed look
+    if (r.fallback) continue;        // fallback keeps its red dashed look
     if (r.type === 'line') {
       if (r.count) segRuns.push([r.start, r.count]);
     } else if (r.type === 'point') {
       // Points highlight only when the vertex itself is the selected node or is
       // referenced via HLMAP; selecting a solid/face lights up its edges, not
       // their endpoint points.
-      if (id === node.id || hlSet.has(id)) ptRuns.push([r.start, 1]);
+      if (isPicked(id)) ptRuns.push([r.start, 1]);
     } else if (r.type === 'face') {
-      faceRuns.push([r.start, r.count]);
+      if (r.count) faceRuns.push([r.start, r.count]);
     } else {
       r.obj.material = M.hiMesh;
       hiMeshes.push(r.obj);
     }
   }
+  const matrices = at.size ? gatherRuns(body.matrices, [...at].map((i) => [i, 1]), 16) : body.matrices.slice();
+  const put = (obj, order) => {
+    obj.renderOrder = order;
+    hiObjs.push(placed && !obj.isInstancedMesh ? atPlaces(obj, matrices) : obj);
+  };
   if (faceRuns.length) {
     // The merged faces' own vertices, by a smaller index.
-    const geo = new THREE.BufferGeometry(), all = faceMesh.geometry;
+    const geo = new THREE.BufferGeometry(), all = body.mesh.geometry;
     for (const k of ['position', 'normal']) geo.setAttribute(k, all.getAttribute(k));
     geo.setIndex(new THREE.BufferAttribute(gatherRuns(all.index.array, faceRuns, 3), 1));
     geo.boundingSphere = all.boundingSphere;
-    const obj = new THREE.Mesh(geo, M.hiFace);
-    obj.renderOrder = ORDER.hiFace;
-    hiObjs.push(obj);
+    put(new THREE.Mesh(geo, M.hiFace), ORDER.hiFace);
   }
   if (segRuns.length) {
-    const geo = new LineSegmentsGeometry();
-    geo.setPositions(gatherRuns(edgeSegs, segRuns, 6));
-    for (const k of ['hiBack', 'hiLine']) {
-      const obj = new LineSegments2(geo, M[k]);
-      obj.renderOrder = ORDER[k];
-      hiObjs.push(obj);
-    }
+    const n = segRuns.reduce((sum, r) => sum + r[1], 0);
+    const segs = gatherRuns(body.segs, segRuns, body.wide, placed ? segmentArray(n) : undefined);
+    const geo = placed ? null : new LineSegmentsGeometry().setPositions(segs);
+    for (const k of ['hiBack', 'hiLine']) put(placed ? placedLines(segs, n, M[k], matrices) : new LineSegments2(geo, M[k]), ORDER[k]);
   }
   if (ptRuns.length) {
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(gatherRuns(vertexPts, ptRuns, 3), 3));
-    const obj = new THREE.Points(geo, M.hiPt);
-    obj.renderOrder = ORDER.hiPt;
-    hiObjs.push(obj);
+    geo.setAttribute('position', new THREE.BufferAttribute(gatherRuns(body.pts, ptRuns, 3), 3));
+    put(new THREE.Points(geo, M.hiPt), ORDER.hiPt);
   }
-  for (const o of hiObjs) root.add(o);
-  showFaces();
 }
 
 // While something is highlighted, the rest of the model fades back. The lines
@@ -1019,10 +1156,10 @@ function clearHighlight() {
     root.remove(o);
     // The faces' vertices are the merged mesh's; disposing would free them there.
     if (o.material === M.hiFace) for (const k of ['position', 'normal']) o.geometry.deleteAttribute(k);
-    o.geometry.dispose();
+    dispose(o);
   }
   for (const m of hiMeshes) m.material = M.mesh;
-  hiNode = null; hiObjs = []; hiMeshes = [];
+  hiNode = null; hiPlace = null; hiObjs = []; hiMeshes = [];
 }
 
 // ---- tree build (native <details>/<summary>) ----
@@ -1035,24 +1172,24 @@ function esc(s) {
 }
 
 let selRow = null;  // selected .row element (sticky single selection)
-let selNode = null; // selected node — drives the 3D highlight when not hovering
-function selectRow(rowEl, node) {
+let selNode = null, selPlace = null; // selected node and its place — drives the 3D highlight when not hovering
+function selectRow(rowEl, node, place) {
   if (selRow) selRow.classList.remove('sel');
   selRow = rowEl; rowEl.classList.add('sel');
-  selNode = node;
-  selectNode(node);
+  selNode = node; selPlace = place;
+  selectNode(node, place);
   showDetail(node);
 }
 function deselect() {
   if (selRow) selRow.classList.remove('sel');
-  selRow = null; selNode = null;
+  selRow = null; selNode = selPlace = null;
   clearHighlight();
   clearDetail();
 }
 // Hover previews an item's geometry in the 3D view; leaving the tree reverts to
 // the selected item (or nothing). Selection (click) and detail are unaffected.
-function hoverNode(node) { selectNode(node); }
-function unhover() { if (selNode) selectNode(selNode); else clearHighlight(); }
+function hoverNode(node, place) { selectNode(node, place); }
+function unhover() { if (selNode) selectNode(selNode, selPlace); else clearHighlight(); }
 
 // Each kind's icon (an id in the icon sprite at the top of <body>); other kinds get a dot.
 const KIND_ICON = {
@@ -1116,9 +1253,10 @@ function rowClass(node) {
   return c;
 }
 
-// Create one tree node element at `depth`. Parents become <details> (filled on
+// Create one tree node element at `depth`, under a component at `place`. Parents become <details> (filled on
 // first open); leaves become a plain clickable row.
-function renderNode(node, depth) {
+function renderNode(node, depth, place = null) {
+  place = placeOf(node, place);
   const pad = `padding-left:${4 + depth * 14}px`;
   const hasKids = node.children && node.children.length;
   if (hasKids) {
@@ -1132,16 +1270,16 @@ function renderNode(node, depth) {
     det.addEventListener('toggle', () => {
       if (det.open && !filled) {
         filled = true;
-        for (const c of node.children) det.appendChild(renderNode(c, depth + 1));
+        for (const c of node.children) det.appendChild(renderNode(c, depth + 1, place));
       }
     });
     sum.addEventListener('click', (e) => {
       if (e.target.closest('.chev')) return;
       // Enter or Space on a focused row (a click with detail 0) still toggles it.
       if (e.detail !== 0) e.preventDefault();
-      if (e.detail !== 0 && sum === selRow) deselect(); else selectRow(sum, node);
+      if (e.detail !== 0 && sum === selRow) deselect(); else selectRow(sum, node, place);
     });
-    sum.addEventListener('mouseenter', () => hoverNode(node));
+    sum.addEventListener('mouseenter', () => hoverNode(node, place));
     return det;
   }
   const row = document.createElement('div');
@@ -1149,8 +1287,8 @@ function renderNode(node, depth) {
   row.setAttribute('style', pad);
   row.innerHTML = rowInner(node, { chevron: false });
   if (!(node.kind === 'Group')) {
-    row.addEventListener('click', () => (row === selRow ? deselect() : selectRow(row, node)));
-    row.addEventListener('mouseenter', () => hoverNode(node));
+    row.addEventListener('click', () => (row === selRow ? deselect() : selectRow(row, node, place)));
+    row.addEventListener('mouseenter', () => hoverNode(node, place));
   }
   return row;
 }

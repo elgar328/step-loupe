@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A part placed many times is kept and drawn from one copy, so large assemblies
+  open faster and in less memory. Its contents carry the same numbers in the
+  tree wherever it is placed. This needs WebGL 2.
 - Selecting a face, or a dimension or tolerance on one, colours the face as
   well as its edges. Selected edges behind a face show through it, darker.
 
