@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Selecting a face, or a dimension or tolerance on one, colours the face as
   well as its edges. Selected edges behind a face show through it, darker.
 
+### Fixed
+
+- The view menu scrolls on a small screen instead of being cut off.
+
 ## [0.1.6] - 2026-11-26
 
 ### Changed

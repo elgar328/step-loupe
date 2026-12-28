@@ -115,7 +115,11 @@
     width: max-content; min-width: 248px; max-width: calc(100vw - 20px);
     padding: 6px; display: flex; flex-direction: column;
     background: var(--menu); border-radius: 12px; font-size: 12.5px; color: var(--text);
+    /* as high as the view leaves room for below the button, then it scrolls */
+    max-height: calc(100vh - 72px); max-height: calc(100dvh - 72px);
+    overflow-y: auto; overscroll-behavior: contain;
   }
+  #vm-panel > * { flex: none; }
   #vm-panel[hidden] { display: none; }   /* display:flex would beat [hidden] */
   .vm-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 6px 5px 8px; min-height: 34px; }
   .seg { flex: none; display: inline-flex; padding: 2px; background: var(--well); border-radius: 8px; }
@@ -243,6 +247,7 @@
   @media (max-width: 640px) {
     #app { flex-direction: column; }
     #view { order: -1; flex: none; height: 50dvh; }   /* 3D on top, ~half the screen */
+    #vm-panel { max-height: calc(50dvh - 72px); }
     #side { width: 100%; min-width: 0; max-width: none; flex: 1 1 auto; min-height: 0; border-right: 0; }
     #side-scroll { min-height: 0; overscroll-behavior: contain; } /* scroll in-panel, no page bleed */
     #detail { max-height: 40%; }                        /* inspector share of the bottom half */
@@ -573,7 +578,9 @@ function showFaces() {
   for (const o of hiObjs) if (o.material === M.hiFace || o.material === M.hiBack) o.visible = on;
   const [all, filled] = faceCount, note = document.getElementById('unfilled');
   note.hidden = !on || filled === all;
-  note.textContent = `${num(all - filled)} of ${num(all)} faces not filled`;
+  note.textContent = `${num(all - filled)} of ${num(all)} ${all === 1 ? 'face' : 'faces'} not filled`;
+  // With faces off, a face without edges has nothing to light up.
+  dimRest(hiMeshes.length > 0 || hiObjs.some((o) => o.visible));
 }
 
 // A polyline's points as segment pairs, written into `out` from segment `at`.
@@ -922,7 +929,6 @@ function selectNode(node) {
   }
   for (const o of hiObjs) root.add(o);
   showFaces();
-  dimRest(hiObjs.length > 0 || hiMeshes.length > 0);
 }
 
 // While something is highlighted, the rest of the model fades back. The lines
