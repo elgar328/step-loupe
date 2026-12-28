@@ -67,16 +67,49 @@
   pre.err { color: var(--error); }
   .drop-hi { outline: 2px dashed var(--accent); outline-offset: -8px; }
 
-  /* over the view: a hint before a file is open, a status line while one reads */
+  /* over the view: a hint before a file is open, the steps while one opens */
   #drop {
     position: absolute; inset: 0; display: flex; align-items: center;
     justify-content: center; pointer-events: none; text-align: center;
   }
-  #drop[hidden], #welcome[hidden], #status[hidden] { display: none; }
+  #drop[hidden], #welcome[hidden], #steps[hidden], #steps [hidden] { display: none; }
   #welcome { font-size: 15px; color: var(--muted); }
-  #status {
-    padding: 8px 14px; border-radius: 999px; font-size: 13px; color: var(--muted);
-    background: #1c2027cc; border: 1px solid var(--line);
+  /* What a file goes through until it shows. Nothing moves but the bar of the step at
+     hand, which leaves a check where it ends. A file that opens at once shows none. */
+  #steps {
+    display: grid; gap: 8px; padding: 14px 18px; border-radius: 12px;
+    font-size: 13px; line-height: 20px; text-align: left; color: var(--faint);
+    background: #1c2027e6; border: 1px solid var(--line);
+    animation: steps-in .2s .3s both;
+  }
+  @keyframes steps-in { from { opacity: 0; } }
+  .step { display: grid; grid-template-columns: auto 88px; column-gap: 18px; justify-content: space-between; transition: color .25s; }
+  .step.now { color: var(--text); }
+  .step.done { color: var(--muted); }
+  .step > div { position: relative; }
+  .step .bar {
+    position: absolute; inset: 8.5px 0 auto; height: 3px; border-radius: 2px;
+    background: #ffffff1f; overflow: hidden; opacity: 0; transition: opacity .2s;
+  }
+  .step.now .bar { opacity: 1; }
+  .step .bar i {
+    display: block; height: 100%; border-radius: 2px; background: var(--accent);
+    transform: scaleX(0); transform-origin: 0; transition: transform .15s linear;
+  }
+  /* How far this step has come cannot be told. A transform and an opacity keep
+     changing while the page itself is busy. */
+  .step.now .bar.flow i { width: 35%; transform: none; transition: none; animation: flow 1.1s ease-in-out infinite; }
+  @keyframes flow { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+  @keyframes glow { from { opacity: .25; } }
+  .step svg {
+    position: absolute; right: 0; top: 3px; width: 14px; height: 14px; fill: none;
+    stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+    stroke-dasharray: 14; stroke-dashoffset: 14.5; transition: stroke-dashoffset .25s .1s;
+  }
+  .step.done svg { stroke-dashoffset: 0; }
+  @media (prefers-reduced-motion: reduce) {
+    .step, .step * { transition: none !important; }
+    .step.now .bar.flow i { width: 100%; animation: glow .9s ease-in-out infinite alternate; }
   }
 
   /* in the view's corner: how many faces have no inside drawn */
@@ -306,7 +339,7 @@
   <div id="view">
     <div id="drop">
       <div id="welcome">Drop a STEP file here</div>
-      <div id="status" hidden></div>
+      <div id="steps" hidden></div>
     </div>
     <div id="unfilled" hidden></div>
     <div id="vm">
@@ -362,13 +395,20 @@ const wasmBytes = new Uint8Array(await (await fetch('./pkg/step_loupe_bg.wasm'))
 // holds the whole file. From file:// the page reads it instead and hands the
 // bytes over, which the Worker then gives out the same way.
 const wasmModule = await WebAssembly.compile(wasmBytes);
+// The steps of opening a file, in order. The reader reports on TRACING and BUILDING
+// by these numbers (`Sink::progress` in lib.rs), its Worker on READING.
+const READING = 0, TRACING = 1, BUILDING = 2, PREPARING = 3, FETCHING = 4;
 const readerUrl = URL.createObjectURL(new Blob([glueSrc, `
 const BLOCK = 8 << 20; // bytes per FileReaderSync call
+const READING = ${READING};
 self.onmessage = (e) => {
   try {
     wasm_bindgen.initSync({ module: e.data.module });
+    const progress = (step, percent) => self.postMessage({ step, percent });
     const file = e.data.file, reader = file && new FileReaderSync();
     let at = 0, block = e.data.bytes || new Uint8Array(0), used = 0;
+    const size = file ? file.size : block.length;
+    let read = 0, told = 0;
     const source = {
       readInto(buf) {
         try {
@@ -388,6 +428,9 @@ self.onmessage = (e) => {
           const n = Math.min(buf.length, block.length - used);
           buf.set(block.subarray(used, used + n));
           used += n;
+          read += n;
+          const percent = Math.floor(read / size * 100);
+          if (percent > told) progress(READING, told = percent);
           return n;
         } catch (err) {
           throw String(err); // the reader reports it as text
@@ -400,6 +443,7 @@ self.onmessage = (e) => {
     const sink = {
       text(bytes) { text.push(decoder.decode(bytes)); },
       geometry(rows, d, tri) { geom.push([rows.slice(), d.slice(), tri.slice()]); },
+      progress,
     };
     wasm_bindgen.load_step(source, sink);
     self.postMessage({ json: text.join(''), geom }, geom.flat().map((a) => a.buffer));
@@ -415,8 +459,9 @@ let reading = null; // the running read: { worker, resolve }
 // Read a STEP file (a Blob) into what the viewer shows: { json, geom }, the JSON
 // bundle as text and the geometry runs. Starting a read cancels the one still
 // running. The Worker gets the Blob itself, not a copy of its bytes, except
-// from file://, where it gets the bytes the page read.
-function readStep(file) {
+// from file://, where it gets the bytes the page read. `progress(step, percent)` is
+// told how the reading goes.
+function readStep(file, progress) {
   if (reading) {
     reading.worker.terminate();
     reading.resolve(CANCELLED);
@@ -431,8 +476,13 @@ function readStep(file) {
       worker.terminate();
       fn();
     };
-    worker.onmessage = (e) => settle(() =>
-      e.data.error ? reject(new Error(e.data.error)) : resolve(e.data));
+    worker.onmessage = (e) => {
+      if (e.data.step !== undefined) {
+        if (reading === me) progress(e.data.step, e.data.percent);
+        return;
+      }
+      settle(() => e.data.error ? reject(new Error(e.data.error)) : resolve(e.data));
+    };
     worker.onerror = (e) => { e.preventDefault(); settle(() => reject(new Error(e.message || 'the reader stopped'))); };
     worker.onmessageerror = () => settle(() => reject(new Error('the read result could not be received')));
     if (location.protocol !== 'file:') {
@@ -558,6 +608,7 @@ function clearScene() {
   edgeSegs = new Float32Array(0); vertexPts = new Float32Array(0);
   faceMesh = null; faceCount = [0, 0];
   showFaces();
+  fitCamera(NO_FIT);
 }
 
 // Put the faces and what belongs to them on screen as `faceMode` says. With faces
@@ -1214,23 +1265,55 @@ function showHeader(h) {
 }
 
 // ---- load ----
-// Over the view: the drop hint ('welcome'), a status line ('status', with its
-// text), or nothing once a file is shown ('none').
-function setDrop(mode, text) {
+// Over the view: the drop hint ('welcome'), the steps of opening a file ('steps'), or
+// nothing once a file is shown ('none').
+function setDrop(mode) {
   document.getElementById('drop').hidden = mode === 'none';
   document.getElementById('welcome').hidden = mode !== 'welcome';
-  const status = document.getElementById('status');
-  status.hidden = mode !== 'status';
-  if (text) status.textContent = text;
+  document.getElementById('steps').hidden = mode !== 'steps';
 }
 
-async function loadBlob(blob, up = 'y') {
+const STEPS = [[FETCHING, 'Downloading'], [READING, 'Reading file'], [TRACING, 'Tracing edges'],
+  [BUILDING, 'Building faces'], [PREPARING, 'Preparing view']];
+document.getElementById('steps').innerHTML = STEPS.map(([, name]) =>
+  `<div class="step"><span>${name}</span><div><div class="bar"><i></i></div><svg viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 7.5 5.5 10.5 11.5 4"/></svg></div></div>`).join('');
+// Show `step` as the one at hand, `percent` done; without a percent its bar flows.
+function showStep(step, percent) {
+  const now = STEPS.findIndex(([s]) => s === step);
+  [...document.getElementById('steps').children].forEach((row, i) => {
+    row.classList.toggle('done', i < now);
+    row.classList.toggle('now', i === now);
+    const bar = row.querySelector('.bar'), flow = i === now && percent === undefined;
+    bar.classList.toggle('flow', flow);
+    // A bar stays full as it fades out, and never runs backwards.
+    const full = i < now ? 1 : i === now && !flow ? percent / 100 : 0;
+    bar.firstChild.style.transform = flow ? '' : `scaleX(${full})`;
+    bar.firstChild.style.transition = full ? '' : 'none';
+  });
+  setDrop('steps');
+}
+// Resolves once what was just changed is on screen, or soon after in a hidden tab,
+// which draws nothing.
+const painted = () => new Promise((resolve) => {
+  requestAnimationFrame(() => setTimeout(resolve));
+  setTimeout(resolve, 100);
+});
+
+let opening = 0; // counts the files opened: an older one stops when it sees a newer
+
+async function loadBlob(blob, up = 'y', fetched = false) {
+  const me = ++opening;
   // The last file stays on screen while this one is read.
-  setDrop('status', 'Reading …');
+  document.getElementById('steps').firstChild.hidden = !fetched;
+  showStep(READING, 0);
   let out, geom = [];
   try {
-    const read = await readStep(blob);
+    const read = await readStep(blob, showStep);
     if (read === CANCELLED) return; // a newer file took over
+    // From here the page itself is busy.
+    showStep(PREPARING);
+    await painted();
+    if (me !== opening) return;
     out = JSON.parse(read.json);
     geom = read.geom;
   } catch (e) {
@@ -1244,12 +1327,21 @@ async function loadBlob(blob, up = 'y') {
   tree.innerHTML = '';
   selRow = null; selNode = null; clearDetail(); // drop lingering selection from the last file
   clearScene();
-  fitCamera(NO_FIT);
-  if (!out.ok) {
-    tree.innerHTML = `<pre class="err">${esc(out.error || 'read failed')}</pre>`;
+  const fail = (why) => {
+    tree.innerHTML = `<pre class="err">${esc(why)}</pre>`;
     setDrop('welcome');
-    return;
+  };
+  if (!out.ok) return fail(out.error || 'read failed');
+  try {
+    show(out, geom, up);
+  } catch (e) { // too little memory, say
+    clearScene();
+    fail(`could not show the model: ${e.message}`);
   }
+}
+
+// Put what was read on screen, and its tree beside it.
+function show(out, geom, up) {
   HLMAP = out.hl || {};
   const wire = new Set((out.nodes || [])
     .filter((n) => n && (n.kind === 'Curve' || n.kind === 'Point')).map((n) => n.id));
@@ -1257,7 +1349,7 @@ async function loadBlob(blob, up = 'y') {
   faceCount = out.faces || faceCount;
   showFaces();
   setUp(up);
-  tree.appendChild(buildTree(linkTree(out)));
+  document.getElementById('tree').appendChild(buildTree(linkTree(out)));
   setDrop('none');
 }
 
@@ -1288,12 +1380,17 @@ async function loadUrl(url, up) {
   let name = url;
   try { name = decodeURIComponent(new URL(url, location.href).pathname.split('/').pop()) || url; } catch (_) {}
   fn.textContent = name; fn.title = url;
-  setDrop('status', 'Loading …');
+  document.getElementById('steps').firstChild.hidden = false;
+  showStep(FETCHING);
+  const me = ++opening;
   try {
     const resp = await fetch(url);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    await loadBlob(await resp.blob(), up);
+    const blob = await resp.blob();
+    if (me !== opening) return; // a newer file took over
+    await loadBlob(blob, up, true);
   } catch (e) {
+    if (me !== opening) return;
     fn.textContent = 'No file loaded';
     setDrop('welcome');
     document.getElementById('tree').innerHTML =

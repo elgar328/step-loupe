@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   surface is faulty or far too large, or lies on a rare kind of offset, keeps
   its lines; the view's corner counts the faces left unfilled, and a face's
   details say why.
+- While a file opens, the view lists the steps it goes through and how far the
+  one at hand has come.
 - **Faces** in the view menu: **Shaded**, **See-through**, or **Off** for lines
   alone. The choice is remembered.
 
@@ -27,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The view menu scrolls on a small screen instead of being cut off.
 - A damaged or hostile file can no longer use up the browser's memory. A model
   too large to show opens in part, and the warnings say so.
+- A file opened while another was still downloading (`?file=`) is no longer
+  replaced by it.
 
 ## [0.1.6] - 2026-11-26
 

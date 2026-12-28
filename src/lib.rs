@@ -113,12 +113,55 @@ extern "C" {
     /// Where the result goes, as it is made. `text(bytes)` takes the next piece
     /// of the JSON bundle, valid UTF-8 by itself; `geometry(rows, d, tri)` the
     /// next run of rendered geometry (see `Geometry`). Both get views into wasm
-    /// memory, valid only during the call.
+    /// memory, valid only during the call. `progress(step, percent)` tells how far
+    /// the step `TRACING` or `BUILDING` has come.
     pub type Sink;
     #[wasm_bindgen(method)]
     fn text(this: &Sink, bytes: &[u8]);
     #[wasm_bindgen(method)]
     fn geometry(this: &Sink, rows: &[u32], d: &[f32], tri: &[u32]);
+    #[wasm_bindgen(method)]
+    fn progress(this: &Sink, step: u32, percent: u32);
+}
+
+/// Sampling the edges' curves.
+const TRACING: u32 = 1;
+/// Filling the faces and placing the parts.
+const BUILDING: u32 = 2;
+
+/// How far one step has come, told at its start and at every percent.
+struct Progress<'a> {
+    tell: Box<dyn FnMut(u32) + 'a>,
+    total: usize,
+    done: usize,
+    told: u32,
+}
+
+impl<'a> Progress<'a> {
+    fn new(total: usize, mut tell: impl FnMut(u32) + 'a) -> Self {
+        tell(0);
+        Progress {
+            tell: Box::new(tell),
+            total,
+            done: 0,
+            told: 0,
+        }
+    }
+
+    /// One more of the total is done.
+    fn one(&mut self) {
+        self.done += 1;
+        self.reach(self.done, self.total);
+    }
+
+    /// `done` of `total` is done, by this count or another.
+    fn reach(&mut self, done: usize, total: usize) {
+        let percent = (done.min(total) as u64 * 100 / total.max(1) as u64) as u32;
+        if percent > self.told {
+            self.told = percent;
+            (self.tell)(percent);
+        }
+    }
 }
 
 /// Bytes of JSON gathered before they go to the sink.
@@ -295,9 +338,14 @@ pub fn load_step(source: &Source, sink: &Sink) {
 
     let scene = model.scene();
     let mut room = ROOM;
-    let (curves, size) = edge_curves(&scene, &mut room);
+    // Every edge is read, then sampled.
+    let edges = scene.all_edges().count();
+    let mut tracing = Progress::new(2 * edges, |p| sink.progress(TRACING, p));
+    let (curves, size) = edge_curves(&scene, &mut room, || tracing.one());
     let sag = CURVE_SAG * size;
-    let lines = edge_lines(curves, sag, &mut room);
+    let lines = edge_lines(curves, sag, &mut room, || tracing.one());
+    let faces = scene.all_faces().count();
+    let building = Progress::new(faces, |p| sink.progress(BUILDING, p));
     let defs: Vec<_> = scene.root_definitions().collect();
     let repeated = repeated(defs.clone());
     let mut b = Builder::new(
@@ -307,6 +355,7 @@ pub fn load_step(source: &Source, sink: &Sink) {
         FaceReader::new(&scene, sag),
         repeated,
         room,
+        building,
     );
     b.json.raw(r#"{"ok":true,"header":"#);
     b.json.value(&header);
@@ -632,6 +681,8 @@ struct Builder<'a> {
     room: usize,
     /// Whether something was left out for want of room.
     short: bool,
+    /// Every face is filled about once, which takes most of the time.
+    progress: Progress<'a>,
 }
 
 impl<'a> Builder<'a> {
@@ -642,6 +693,7 @@ impl<'a> Builder<'a> {
         reader: FaceReader<'a>,
         repeated: HashSet<EntityKey>,
         room: usize,
+        progress: Progress<'a>,
     ) -> Self {
         Builder {
             next: 0,
@@ -661,6 +713,7 @@ impl<'a> Builder<'a> {
             faces: [0; 2],
             room,
             short: false,
+            progress,
         }
     }
 
@@ -1136,7 +1189,11 @@ impl<'a> Builder<'a> {
             )));
         }
         self.faces[0] += 1;
-        let fill = || self.reader.fill(face, &self.lines);
+        let fill = || {
+            let mesh = self.reader.fill(face, &self.lines);
+            self.progress.one();
+            mesh
+        };
         let mesh = self.meshes.get(face.key(), again, fill);
         match &*mesh {
             Ok(m) => {
@@ -1149,6 +1206,8 @@ impl<'a> Builder<'a> {
             }
             Err(why) => fmeta.push(kv("filled", &format!("no ({why})"))),
         }
+        // A model too large to show ends with the room, not with the faces.
+        self.progress.reach(ROOM - self.room, ROOM);
         // a feature referencing this face highlights the face and its edges
         self.light(face.key(), &drawn);
         let node = self.put(fid, "Face", format!("Face ({sk})"), fmeta, bounds);
@@ -1446,9 +1505,16 @@ fn flatten_world(pts: &[[f64; 3]], world: &Mat) -> Vec<f32> {
 /// without a usable curve is missing.
 type EdgeLines = HashMap<EntityKey, Vec<P3>>;
 
-fn edge_lines(curves: Vec<(EntityKey, NurbsCurve)>, sag: f64, room: &mut usize) -> EdgeLines {
+/// Calls `each` at every curve.
+fn edge_lines(
+    curves: Vec<(EntityKey, NurbsCurve)>,
+    sag: f64,
+    room: &mut usize,
+    mut each: impl FnMut(),
+) -> EdgeLines {
     let mut lines = HashMap::new();
     for (key, c) in curves {
+        each();
         let line = tessellate_nurbs(&c.control_points, &c.weights, &c.knots, c.degree, sag);
         *room = room.saturating_sub(size_of_val(&line[..]));
         if *room == 0 {
@@ -1806,8 +1872,12 @@ const CURVE_MAX_DEGREE: usize = 25; // step-io's to_nurbs gives degrees 1–25
 /// Every edge's curve as a NURBS, by edge, and the diagonal of the box around
 /// every curve's control points, which holds every curve drawn (0 when there
 /// are none). Thousands of edges may lie on one long curve: when the curves alone
-/// take all the `room`, none is left.
-fn edge_curves(scene: &Scene<'_>, room: &mut usize) -> (Vec<(EntityKey, NurbsCurve)>, f64) {
+/// take all the `room`, none is left. Calls `each` at every edge.
+fn edge_curves(
+    scene: &Scene<'_>,
+    room: &mut usize,
+    mut each: impl FnMut(),
+) -> (Vec<(EntityKey, NurbsCurve)>, f64) {
     let mut curves = Vec::new();
     let mut left = *room;
     let mut lo = [f64::INFINITY; 3];
@@ -1823,6 +1893,7 @@ fn edge_curves(scene: &Scene<'_>, room: &mut usize) -> (Vec<(EntityKey, NurbsCur
         }
     };
     for edge in scene.all_edges() {
+        each();
         if let Some(nc) = edge.to_nurbs() {
             add(&nc.control_points);
             // Each point with its weight and knot, 40 bytes.
@@ -2019,6 +2090,7 @@ fn rgb_hex(c: Rgb) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
 
     fn sample() -> model::StepModel {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/sample/nist-ctc05.step");
@@ -2031,9 +2103,9 @@ mod tests {
     fn faces(model: &model::StepModel) -> Vec<(String, Result<FaceMesh, &'static str>)> {
         let scene = model.scene();
         let mut room = ROOM;
-        let (curves, size) = edge_curves(&scene, &mut room);
+        let (curves, size) = edge_curves(&scene, &mut room, || ());
         let sag = CURVE_SAG * size;
-        let lines = edge_lines(curves, sag, &mut room);
+        let lines = edge_lines(curves, sag, &mut room, || ());
         let reader = FaceReader::new(&scene, sag);
         let one = |f: Face<'_>| {
             let kind = kind_name(&format!("{:?}", f.surface().kind()));
@@ -2535,10 +2607,15 @@ END-ISO-10303-21;
     fn repeated_part() {
         let (model, _) = step_io::read(assembly().as_bytes()).expect("it reads");
         let scene = model.scene();
-        let mut room = ROOM;
-        let (curves, size) = edge_curves(&scene, &mut room);
+        // Most of the room is spent already.
+        let mut room = ROOM / 5;
+        let edges = scene.all_edges().count();
+        let mut ticks = 0;
+        let (curves, size) = edge_curves(&scene, &mut room, || ticks += 1);
+        assert!(edges > 0 && ticks == edges);
         let sag = CURVE_SAG * size;
-        let lines = edge_lines(curves, sag, &mut room);
+        let lines = edge_lines(curves, sag, &mut room, || ticks += 1);
+        assert_eq!(ticks, 2 * edges);
         // Too little is drawn for anything to reach the sink.
         let sink: Sink = JsValue::NULL.unchecked_into();
         let roots: Vec<_> = scene.root_definitions().collect();
@@ -2546,7 +2623,9 @@ END-ISO-10303-21;
         let repeated = repeated(roots.clone());
         assert_eq!(repeated.len(), 2);
         let reader = FaceReader::new(&scene, sag);
-        let mut b = Builder::new(&sink, sag, lines, reader, repeated, room);
+        let told = RefCell::new(Vec::new());
+        let progress = Progress::new(scene.all_faces().count(), |p| told.borrow_mut().push(p));
+        let mut b = Builder::new(&sink, sag, lines, reader, repeated, room, progress);
         b.emit_def(
             &roots[0],
             &IDENTITY,
@@ -2556,6 +2635,10 @@ END-ISO-10303-21;
             &mut HashSet::new(),
         );
         assert_eq!(b.faces, [7, 7]);
+        // Four faces are filled; the places after a part's first add nothing. The room
+        // spent is ahead of them until the last.
+        assert_eq!(b.progress.done, 4);
+        assert_eq!(*told.borrow(), [0, 25, 80, 100]);
 
         let mut at = 0;
         let mut drawn = Vec::new();
@@ -2594,6 +2677,39 @@ END-ISO-10303-21;
         assert_eq!(want.len(), 3);
         let kept: HashSet<_> = b.meshes.kept.keys().copied().collect();
         assert_eq!(kept, want);
+    }
+
+    /// Told at the start, then only as the percent rises, to 100 and no further.
+    #[test]
+    fn progress() {
+        let told = |total: usize, go: &dyn Fn(&mut Progress<'_>)| {
+            let mut told = Vec::new();
+            go(&mut Progress::new(total, |p| told.push(p)));
+            told
+        };
+        let count = |n: usize| {
+            move |p: &mut Progress<'_>| {
+                for _ in 0..n {
+                    p.one();
+                }
+            }
+        };
+        assert_eq!(told(3, &count(3)), [0, 33, 66, 100]);
+        // More than the total: a face too big to keep is filled at every place.
+        assert_eq!(told(2, &count(5)), [0, 50, 100]);
+        assert_eq!(told(100_000, &count(100_000)), Vec::from_iter(0..=100));
+        // Nothing to do, and the most there can be.
+        assert_eq!(told(0, &count(1)), [0]);
+        let most = |p: &mut Progress<'_>| p.reach(usize::MAX >> 8, usize::MAX >> 7);
+        assert_eq!(told(1, &most), [0, 49]);
+        // The room spent counts where it is ahead of the faces, and never takes back.
+        let ahead = |p: &mut Progress<'_>| {
+            p.reach(1, 2);
+            p.one();
+            p.reach(1, 4);
+            p.reach(4, 4);
+        };
+        assert_eq!(told(10, &ahead), [0, 50, 100]);
     }
 
     /// Only a face that comes again is kept, while there is room, and then not filled
