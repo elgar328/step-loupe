@@ -27,8 +27,8 @@ Try it on a sample file (NIST CTC 05, public domain):
 - **View menu:** the settings button at the view's top right switches to Z
   up (or add `&up=z` to a `?file=` address), to an orthographic view, shows
   the faces shaded, see-through or not at all, or fits the model back into the
-  view. Planes, cylinders, cones, spheres and tori are filled; other faces show
-  their edges only.
+  view. A face shows its edges only where its boundary or surface is faulty or
+  far too large, or its surface is an offset of a rare kind.
 
 ## Build
 

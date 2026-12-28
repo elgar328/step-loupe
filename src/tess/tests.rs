@@ -148,9 +148,9 @@ fn check_rim(name: &str, m: &FaceMesh, loops: &[Vec<P3>]) {
         norm(sub(p, lerp(a, b, t)))
     };
     for ((a, b), n) in used {
-        assert!(n <= 2, "{name}: a side in {n} triangles");
         let (a, b) = (m.pos[a], m.pos[b]);
         let long = norm(sub(a, b));
+        assert!(n <= 2, "{name}: a side in {n} triangles at {a:?} {b:?}");
         if n == 2 || long < 1e-8 {
             continue;
         }
@@ -1446,26 +1446,832 @@ fn bridges_on_vast_rings() {
     }
 }
 
+/// A comb of `n` points, its teeth reaching from 0.1 to 0.9.
+fn comb(n: u32) -> Vec<[f64; 2]> {
+    let tooth = |i: u32| {
+        [
+            0.05 + 0.9 * f64::from(i) / f64::from(n),
+            if i.is_multiple_of(2) { 0.1 } else { 0.9 },
+        ]
+    };
+    let mut out: Vec<_> = (0..n).map(tooth).collect();
+    out.extend([[0.95, 0.05], [0.05, 0.05]]);
+    out
+}
+
 /// Everything a face makes is bounded where it is made: nothing later would tell, since
 /// a face too large is refused in the end anyway.
 #[test]
 fn refuses_what_multiplies() {
-    // A comb of `n` points, its teeth reaching from 0.1 to 0.9.
-    let raw = |n: u32| -> Vec<Raw> {
-        let tooth = |i: u32| {
-            let (a, h) = (
-                f64::from(i) / f64::from(n),
-                if i.is_multiple_of(2) { 0.1 } else { 0.9 },
-            );
-            (a, h, [a, h, 0.0])
-        };
-        (1..n)
-            .map(|i| Raw::new(tooth(i - 1), tooth(i), 0))
-            .collect()
+    let teeth = comb(100_000);
+    let spot = |c: [f64; 2]| (c[0], c[1], [c[0], c[1], 0.0]);
+    let raw = |teeth: &[[f64; 2]]| -> Vec<Raw> {
+        let ends = teeth.windows(2);
+        ends.map(|w| Raw::new(spot(w[0]), spot(w[1]), 0)).collect()
     };
     let places: Vec<f64> = (0..=100).map(|i| f64::from(i) / 100.0).collect();
-    // Every tooth passes eighty rows.
-    let many = cut_at_rows(&raw(100_000), &places, false);
-    assert_eq!(many.err(), Some(Unfilled::Vast));
-    assert!(cut_at_rows(&raw(1000), &places, false).is_ok());
+    // Every tooth passes eighty rows, or eighty creases.
+    let many = raw(&teeth);
+    assert_eq!(
+        cut_at_rows(&many, &places, false).err(),
+        Some(Unfilled::Vast)
+    );
+    assert_eq!(
+        split(many, &places, |s| &mut s.h).err(),
+        Some(Unfilled::Vast)
+    );
+    let few = raw(&teeth[..1000]);
+    assert!(cut_at_rows(&few, &places, false).is_ok());
+    assert_eq!(
+        split(few, &places, |s| &mut s.h).map(|r| r.len()),
+        Ok(999 * 80)
+    );
+    // Every tooth is a straight line across a sheet of waved ones, and gets points of
+    // its own.
+    let count = 43;
+    let row = |x: f64| -> Vec<P3> {
+        let at = |j: i32| {
+            let aside = if j % 2 == 0 { 0.04 } else { -0.04 };
+            [x + aside, f64::from(j) / f64::from(count - 1), 0.0]
+        };
+        (0..count).map(at).collect()
+    };
+    let inner = (1..(count - 1) / 2).flat_map(|j| [f64::from(j); 2]);
+    let end = f64::from((count - 1) / 2);
+    let sheet = NurbsSurface {
+        degree_u: 1,
+        degree_v: 2,
+        control_points: vec![row(0.0), row(1.0)],
+        weights: vec![vec![1.0; 43]; 2],
+        knots_u: vec![0.0, 0.0, 1.0, 1.0],
+        knots_v: [0.0; 3].into_iter().chain(inner).chain([end; 3]).collect(),
+    };
+    let lp: Vec<P3> = comb(100).iter().map(|c| [c[0], c[1], 0.0]).collect();
+    let laid = |most: usize| {
+        let laid = net::lay_out(&sheet, 0.0, std::slice::from_ref(&lp), 1.3, most);
+        laid.map(|l| l.raw.len())
+    };
+    assert!(laid(1000).is_ok_and(|n| n > 500), "{:?}", laid(1000));
+    assert_eq!(laid(300), Err(Unfilled::Vast));
+}
+
+fn unclamped(n: usize, degree: usize) -> Vec<f64> {
+    let inner = (1..n - degree).map(|i| i as f64);
+    let end = (n - degree) as f64;
+    let ends = |t: f64| std::iter::repeat_n(t, degree + 1);
+    ends(0.0).chain(inner).chain(ends(end)).collect()
+}
+
+/// Knots whose length is no number, a repeated first knot, or an offset that is none.
+#[test]
+fn refuses_nets_without_a_range() {
+    let sheet = |knots: Vec<f64>| {
+        let row = |x: f64| (0..5).map(|j| [x, f64::from(j), 0.0]).collect();
+        NurbsSurface {
+            degree_u: 1,
+            degree_v: 3,
+            control_points: vec![row(0.0), row(1.0)],
+            weights: vec![vec![1.0; 5]; 2],
+            knots_u: vec![0.0, 0.0, 1.0, 1.0],
+            knots_v: knots,
+        }
+    };
+    let lp = vec![
+        [0.1, 1.0, 0.0],
+        [0.9, 1.0, 0.0],
+        [0.9, 3.0, 0.0],
+        [0.1, 3.0, 0.0],
+    ];
+    let go = |knots: &[f64], out: f64| {
+        let basis = Box::new(sheet(knots.to_vec()));
+        fill(&Carrier::Net { basis, out }, std::slice::from_ref(&lp), 0.0).map(|m| area(&m))
+    };
+    let far = [
+        -1e308, -1e308, -1e308, -1e308, -1e308, 1e308, 1e308, 1e308, 1e308,
+    ];
+    assert_eq!(go(&far, 0.0).err(), Some(Unfilled::Surface));
+    let even = unclamped(5, 3);
+    for out in [f64::NAN, f64::INFINITY] {
+        assert_eq!(go(&even, out).err(), Some(Unfilled::Surface));
+    }
+    assert!((go(&even, 0.0).unwrap() - 1.6).abs() < 1e-6);
+    // One knot more than the start needs.
+    let again = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    assert!(go(&again, 0.0).is_ok_and(|a| a.is_finite()));
+}
+
+/// A square tube keeps all four edges sharp, the one where its parameter starts too.
+#[test]
+fn creases_where_a_net_closes() {
+    let ring = [
+        [1.0, 1.0],
+        [-1.0, 1.0],
+        [-1.0, -1.0],
+        [1.0, -1.0],
+        [1.0, 1.0],
+    ];
+    let tube = NurbsSurface {
+        degree_u: 1,
+        degree_v: 1,
+        control_points: ring
+            .iter()
+            .map(|c| [0.0, 4.0].map(|z| [c[0], c[1], z]).to_vec())
+            .collect(),
+        weights: vec![vec![1.0; 2]; 5],
+        knots_u: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+        knots_v: vec![0.0, 0.0, 1.0, 1.0],
+    };
+    // Rims with their points off the edges but for the corners.
+    let rim = |z: f64| -> Vec<P3> {
+        let side = |w: &[[f64; 2]]| {
+            [0.0, 0.3, 0.8].map(|t| {
+                [
+                    w[0][0] + (w[1][0] - w[0][0]) * t,
+                    w[0][1] + (w[1][1] - w[0][1]) * t,
+                    z,
+                ]
+            })
+        };
+        ring.windows(2).flat_map(side).collect()
+    };
+    let mesh = fill(
+        &Carrier::Net {
+            basis: Box::new(tube),
+            out: 0.0,
+        },
+        &[rim(1.0), rim(3.0)],
+        0.0,
+    )
+    .unwrap();
+    assert!((area(&mesh) - 16.0).abs() < 1e-6, "{}", area(&mesh));
+    // Away from the edges every normal is square to its side.
+    let slanted = mesh.pos.iter().zip(&mesh.nor).filter(|(p, n)| {
+        let edge = p[0].abs().min(p[1].abs()) > 1.0 - 1e-9;
+        !edge && n[0].abs().max(n[1].abs()) < 0.999
+    });
+    assert_eq!(slanted.count(), 0);
+    let corner = mesh
+        .pos
+        .iter()
+        .zip(&mesh.nor)
+        .filter(|(p, _)| p[0] > 1.0 - 1e-2 && p[1] > 1.0 - 1e-2);
+    let ways: HashSet<_> = corner
+        .map(|(_, n)| [n[0].round() as i32, n[1].round() as i32])
+        .collect();
+    assert!(ways.contains(&[1, 0]) && ways.contains(&[0, 1]), "{ways:?}");
+}
+
+/// A tube round `ring` (closed), 4 high, as a net that closes in u.
+fn tube(ring: &[[f64; 2]], high: f64) -> NurbsSurface {
+    let n = ring.len();
+    NurbsSurface {
+        degree_u: 1,
+        degree_v: 1,
+        control_points: ring
+            .iter()
+            .map(|c| [0.0, high].map(|z| [c[0], c[1], z]).to_vec())
+            .collect(),
+        weights: vec![vec![1.0; 2]; n],
+        knots_u: unclamped(n, 1),
+        knots_v: vec![0.0, 0.0, 1.0, 1.0],
+    }
+}
+
+/// Whatever part of a closed net a face covers, its creases are found.
+#[test]
+fn creases_wherever_the_face_lies() {
+    let ring = [
+        [1.0, 1.0],
+        [-1.0, 1.0],
+        [-1.0, -1.0],
+        [1.0, -1.0],
+        [1.0, 1.0],
+    ];
+    let at = |u: f64, z: f64| {
+        let i = (u.floor() as usize).min(3);
+        let f = u - i as f64;
+        let [x, y] = [0, 1].map(|k| ring[i][k] + (ring[i + 1][k] - ring[i][k]) * f);
+        [x, y, z]
+    };
+    // A whole ring of the tube, whose rims have all their points on one side but one.
+    for (from, to) in [(0.1, 0.4), (1.2, 1.5), (2.6, 2.9), (3.5, 3.8)] {
+        let us: Vec<f64> = (0..=4)
+            .map(|i| from + (to - from) * f64::from(i) / 4.0)
+            .collect();
+        let patch = tube(&ring, 4.0);
+        let raw_patch = fill(
+            &Carrier::Net {
+                basis: Box::new(patch),
+                out: 0.0,
+            },
+            &[us.iter()
+                .map(|u| at(*u, 1.0))
+                .chain(us.iter().rev().map(|u| at(*u, 3.0)))
+                .collect()],
+            0.0,
+        );
+        let got = area(&raw_patch.unwrap());
+        assert!(
+            (got - 2.0 * 2.0 * (to - from)).abs() < 1e-6,
+            "{from}: {got}"
+        );
+    }
+    // Nothing but a hole: the rest of the tube, both rims far from the hole.
+    let hole = |a: f64, b: f64| vec![at(a, 1.0), at(b, 1.0), at(b, 3.0), at(a, 3.0)];
+    let side = |z: f64| -> Vec<P3> { (0..12).map(|i| at(f64::from(i) / 3.0, z)).collect() };
+    let mesh = fill(
+        &Carrier::Net {
+            basis: Box::new(tube(&ring, 4.0)),
+            out: 0.0,
+        },
+        &[side(0.0), side(4.0), hole(3.5, 3.8)],
+        0.0,
+    )
+    .unwrap();
+    assert!((area(&mesh) - 32.0 + 1.2).abs() < 1e-6, "{}", area(&mesh));
+}
+
+/// A long tube with many points round its rims stays whole where its angle starts.
+#[test]
+fn long_tubes_close() {
+    let n = 3200;
+    let ring: Vec<_> = (0..=n)
+        .map(|i| {
+            let (s, c) = (TAU * f64::from(i % n) / f64::from(n)).sin_cos();
+            [c, s]
+        })
+        .collect();
+    let rim = |z: f64| {
+        ring[..n as usize]
+            .iter()
+            .map(|c| [c[0], c[1], z])
+            .collect::<Vec<P3>>()
+    };
+    let basis = Box::new(tube(&ring, 1e4));
+    let mesh = fill(
+        &Carrier::Net { basis, out: 0.0 },
+        &[rim(0.0), rim(1e4)],
+        0.0,
+    );
+    let got = area(&mesh.unwrap()) / (TAU * 1e4);
+    assert!((got - 1.0).abs() < 1e-5, "{got}");
+}
+
+/// The long side of a tube within a ring is nearly half of its way round.
+#[test]
+fn long_sides_of_closed_nets() {
+    let round = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
+    let ring = [
+        [200.0, 0.0],
+        [201.0, 0.0],
+        [201.0, 100.0],
+        [200.0, 100.0],
+        [200.0, 0.0],
+    ];
+    let net = NurbsSurface {
+        degree_u: 1,
+        degree_v: 1,
+        control_points: round
+            .iter()
+            .map(|d| ring.map(|c| [d[0] * c[0], d[1] * c[0], c[1]]).to_vec())
+            .collect(),
+        weights: vec![vec![1.0; 5]; 5],
+        knots_u: unclamped(5, 1),
+        knots_v: vec![0.0, 0.0, 1.0, 101.0, 102.0, 202.0, 202.0],
+    };
+    // One corner cut out of the ring, by its corners alone.
+    let side = |c: [f64; 2], t: f64| [c[0] * (1.0 - t), c[0] * t, c[1]];
+    let lp = vec![
+        side(ring[1], 0.2),
+        side(ring[1], 0.4),
+        side(ring[2], 0.4),
+        side(ring[2], 0.2),
+    ];
+    for lp in [lp.clone(), back(lp)] {
+        let got = fill(
+            &Carrier::Net {
+                basis: Box::new(net.clone()),
+                out: 0.0,
+            },
+            &[lp],
+            0.0,
+        );
+        assert!(got.is_ok(), "{:?}", got.err());
+    }
+}
+
+/// Two creases so near that a row beside one is a row beside the other.
+#[test]
+fn creases_side_by_side() {
+    let at = [0.0, 0.5, 0.5002, 1.0];
+    let row = |x: f64| -> Vec<P3> {
+        let up = 0.3 * (1.0 - (2.0 * x - 1.0).abs());
+        at.iter()
+            .zip([0.0, 0.3, 0.3, 0.0])
+            .map(|(v, z)| [x, *v, z + up])
+            .collect()
+    };
+    let net = NurbsSurface {
+        degree_u: 1,
+        degree_v: 1,
+        control_points: [0.0, 0.5, 1.0].map(row).to_vec(),
+        weights: vec![vec![1.0; 4]; 3],
+        knots_u: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        knots_v: vec![0.0, 0.0, 0.5, 0.5002, 1.0, 1.0],
+    };
+    let lp = vec![
+        [0.0, 0.0, 0.0],
+        [0.5, 0.0, 0.3],
+        [1.0, 0.0, 0.0],
+        [1.0, 0.5001, 0.3],
+        [0.5, 0.5001, 0.6],
+        [0.5, 1.0, 0.3],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.5001, 0.3],
+    ];
+    let got = fill(
+        &Carrier::Net {
+            basis: Box::new(net),
+            out: 0.0,
+        },
+        &[lp],
+        0.0,
+    );
+    assert!(got.is_ok(), "{:?}", got.err());
+}
+
+/// A round surface of the two radii as a net, u around the axis and v around the tube:
+/// from pole to pole for a sphere.
+fn round_net(major: f64, minor: f64) -> NurbsSurface {
+    // A full circle in quarters, or its right half: points and weights.
+    let r = 0.5f64.sqrt();
+    let circle = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, r),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, r),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, r),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, r),
+        (1.0, 0.0, 1.0),
+    ];
+    let half = [circle[6], circle[7], circle[0], circle[1], circle[2]];
+    let tube: Vec<_> = if major > 0.0 {
+        circle.to_vec()
+    } else {
+        half.to_vec()
+    };
+    let knots = |quarters: usize| -> Vec<f64> {
+        let inner = (1..quarters).flat_map(|i| [i as f64; 2]);
+        let ends = |t: f64| std::iter::repeat_n(t, 3);
+        ends(0.0)
+            .chain(inner)
+            .chain(ends(quarters as f64))
+            .collect()
+    };
+    let point = |(c, s, _): (f64, f64, f64), (x, z, _): (f64, f64, f64)| {
+        [(major + minor * x) * c, (major + minor * x) * s, minor * z]
+    };
+    NurbsSurface {
+        degree_u: 2,
+        degree_v: 2,
+        control_points: circle
+            .iter()
+            .map(|c| tube.iter().map(|t| point(*c, *t)).collect())
+            .collect(),
+        weights: circle
+            .iter()
+            .map(|c| tube.iter().map(|t| c.2 * t.2).collect())
+            .collect(),
+        knots_u: knots(4),
+        knots_v: knots((tube.len() - 1) / 2),
+    }
+}
+
+/// On a ball a loop bounds two faces, through a pole or not: its direction tells.
+#[test]
+fn nets_from_pole_to_pole() {
+    let whole = 16.0 * PI;
+    let ball = |lp: Vec<P3>, want: f64, name: &str| {
+        let basis = Box::new(round_net(0.0, 2.0));
+        let mesh = fill(&Carrier::Net { basis, out: 0.0 }, &[lp], 0.0);
+        let got = area(&mesh.unwrap_or_else(|e| panic!("{name}: {}", e.reason())));
+        assert!((got / want - 1.0).abs() < 0.01, "{name}: {got}, not {want}");
+    };
+    let q = PI / 2.0;
+    let north = walk(0.0, 2.0, &[(0.0, 0.0), (q, 0.0), (q, q), (0.0, q)]);
+    let south = walk(0.0, 2.0, &[(0.0, -q), (q, -q), (q, 0.0), (0.0, 0.0)]);
+    let round = walk(0.0, 2.0, &[(0.0, 0.0), (q, 0.0), (q, 1.0), (0.0, 1.0)]);
+    let some = 4.0 * q * 1.0f64.sin();
+    for (name, lp, part) in [
+        ("north", north.clone(), whole / 8.0),
+        ("south", south.clone(), whole / 8.0),
+        ("clear", round, some),
+    ] {
+        ball(lp.clone(), part, name);
+        ball(back(lp), whole - part, &format!("{name} back"));
+    }
+    // Seen in files: the other pole as a point of the boundary, and the loop reversed.
+    for (lp, pole) in [(north, -2.0), (south, 2.0)] {
+        for lp in [lp.clone(), back(lp)] {
+            let basis = Box::new(round_net(0.0, 2.0));
+            let loops = [lp, vec![[0.0, 0.0, pole]]];
+            let got = area(&fill(&Carrier::Net { basis, out: 0.0 }, &loops, 0.0).unwrap());
+            assert!((got / whole * 8.0 - 1.0).abs() < 0.01, "{pole}: {got}");
+        }
+    }
+}
+
+/// A thin ring with many points round its tube, one of them just past the cut.
+#[test]
+fn thin_rings_close() {
+    for (major, n) in [(1e5, 40), (1e5, 400), (1e5, 1000), (5.0, 400)] {
+        let basis = Box::new(round_net(major, 1.0));
+        let round = |a: f64| -> Vec<P3> {
+            (0..n)
+                .map(|i| on(major, 1.0, a, TAU * f64::from(i) / f64::from(n)))
+                .collect()
+        };
+        let mesh = fill(
+            &Carrier::Net { basis, out: 0.0 },
+            &[round(0.2), back(round(0.3))],
+            0.0,
+        );
+        let got = area(&mesh.unwrap_or_else(|e| panic!("{major}: {}", e.reason())));
+        let part = TAU * major * 0.1;
+        let (small, large) = (got / part - 1.0, got / (TAU * TAU * major - part) - 1.0);
+        assert!(
+            small.abs().min(large.abs()) < 0.02,
+            "{major} {n}: {got} {part}"
+        );
+    }
+}
+
+fn net(basis: NurbsSurface, out: f64) -> Carrier {
+    let basis = Box::new(basis);
+    Carrier::Net { basis, out }
+}
+
+/// The same surface with its parameters the other way round, facing the other way.
+fn swapped(s: &NurbsSurface) -> NurbsSurface {
+    let points = &s.control_points;
+    let (n, m) = (points.len(), points[0].len());
+    NurbsSurface {
+        degree_u: s.degree_v,
+        degree_v: s.degree_u,
+        control_points: (0..m)
+            .map(|j| (0..n).map(|i| points[i][j]).collect())
+            .collect(),
+        weights: (0..m)
+            .map(|j| (0..n).map(|i| s.weights[i][j]).collect())
+            .collect(),
+        knots_u: s.knots_v.clone(),
+        knots_v: s.knots_u.clone(),
+    }
+}
+
+/// A net closed in v as `round_net` gives it, begun `quarters` further round its tube.
+fn turned(mut s: NurbsSurface, quarters: usize) -> NurbsSurface {
+    fn on<T: Copy>(row: &[T], by: usize) -> Vec<T> {
+        (0..9).map(|j| row[(j + by) % 8]).collect()
+    }
+    for (p, w) in s.control_points.iter_mut().zip(&mut s.weights) {
+        (*p, *w) = (on(p, 2 * quarters), on(w, 2 * quarters));
+    }
+    s
+}
+
+/// The cylinder of radius `r` from height -1 to 5, faced outwards.
+fn pipe(r: f64) -> NurbsSurface {
+    let ring = round_net(r, 0.0);
+    let high = |rows: &[Vec<P3>]| {
+        let up = |c: &Vec<P3>| [-1.0, 5.0].map(|z| [c[0][0], c[0][1], z]).to_vec();
+        rows.iter().map(up).collect()
+    };
+    NurbsSurface {
+        degree_v: 1,
+        control_points: high(&ring.control_points),
+        weights: ring.weights.iter().map(|w| vec![w[0]; 2]).collect(),
+        knots_v: vec![0.0, 0.0, 1.0, 1.0],
+        ..ring
+    }
+}
+
+/// `net` fills like its `form` does, whichever of its parameters comes first.
+#[track_caller]
+fn fills_alike(name: &str, form: &Carrier, (s, out): (&NurbsSurface, f64), loops: &[Vec<P3>]) {
+    let want = fill(form, loops, 0.0).unwrap_or_else(|e| panic!("{name}, form: {e:?}"));
+    fills_round(name, &net(s.clone(), out), loops, area(&want));
+    let loops: Vec<_> = loops.iter().cloned().map(back).collect();
+    let name = format!("{name}, swapped");
+    fills_round(&name, &net(swapped(s), -out), &loops, area(&want));
+}
+
+#[test]
+fn nets_like_their_forms() {
+    // A plane whose parameters run unevenly.
+    let row = |x: f64| [-1.0, 0.0, 4.0].map(|y| [x, y, 0.0]).to_vec();
+    let sheet = NurbsSurface {
+        degree_u: 1,
+        degree_v: 2,
+        control_points: [-1.0, 1.0, 4.0].map(row).to_vec(),
+        weights: vec![vec![1.0, 2.0, 1.0]; 3],
+        knots_u: vec![0.0, 0.0, 0.7, 1.0, 1.0],
+        knots_v: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let plate = [square(0.0, 0.0, 3.0), back(square(1.0, 1.0, 1.0))];
+    fills_alike("a plate", &plane(), (&sheet, 0.0), &plate);
+
+    let mut seam = arc(2.0, 0.0, 0.0, TAU);
+    seam.extend(arc(2.0, 3.0, TAU, 0.0));
+    let window = round(&[(-0.4, 1.0), (0.4, 1.0), (0.4, 2.0), (-0.4, 2.0)]);
+    let rims = [ring(2.0, 0.0, 0.3), back(ring(2.0, 3.0, 1.7))];
+    let faces = [
+        ("a panel", vec![patch(2.0, 3.0, [0.5, 1.5], [0.8, 1.2])]),
+        (
+            "over the start",
+            vec![patch(2.0, 3.0, [-1.5, 1.5], [-1.0, 1.0])],
+        ),
+        ("a tube with a seam", vec![seam]),
+        ("a tube", rims.to_vec()),
+    ];
+    for (name, loops) in &faces {
+        fills_alike(name, &cylinder(2.0), (&pipe(2.0), 0.0), loops);
+        // The same cylinder as an offset of two others.
+        fills_alike(name, &cylinder(2.0), (&pipe(1.5), 0.5), loops);
+        fills_alike(name, &cylinder(2.0), (&pipe(3.0), -1.0), loops);
+    }
+    // Its sides are chords, so its area is not quite the cylinder's.
+    let [low, high] = rims;
+    let m = fill(&net(pipe(2.0), 0.0), &[low, high, window], 0.0).unwrap();
+    assert!((area(&m) / (12.0 * PI - 1.6) - 1.0).abs() < 0.012);
+
+    let (ball_net, less) = (round_net(0.0, 2.0), round_net(0.0, 1.2));
+    let faces = [
+        (
+            "a patch",
+            walk(0.0, 2.0, &[(0.2, -0.5), (1.5, -0.5), (1.0, 0.8)]),
+        ),
+        ("a cap", path(0.0, 2.0, &[(0.0, 0.5), (TAU, 0.5)])),
+        (
+            "all but a cap",
+            back(path(0.0, 2.0, &[(0.0, 0.5), (TAU, 0.5)])),
+        ),
+    ];
+    for (name, lp) in faces {
+        fills_alike(name, &ball(), (&ball_net, 0.0), std::slice::from_ref(&lp));
+        fills_alike(name, &ball(), (&less, 0.8), &[lp]);
+    }
+
+    let whole = [(0.0, 0.0), (TAU, 0.0), (TAU, TAU), (0.0, TAU)];
+    let around = |t: f64| path(5.0, 2.0, &[(0.0, t), (TAU, t)]);
+    let faces = [
+        (
+            "a ring's patch",
+            vec![walk(
+                5.0,
+                2.0,
+                &[(-0.5, -0.8), (1.0, -0.8), (1.0, 2.0), (-0.5, 2.0)],
+            )],
+        ),
+        ("a belt", vec![around(0.5), back(around(2.0))]),
+        ("the other belt", vec![back(around(0.5)), around(2.0)]),
+        ("a whole ring", vec![walk(5.0, 2.0, &whole)]),
+    ];
+    for (name, loops) in &faces {
+        fills_alike(name, &ring_of(), (&round_net(5.0, 2.0), 0.0), loops);
+        fills_alike(name, &ring_of(), (&round_net(5.0, 1.0), 1.0), loops);
+    }
+}
+
+/// A bend so tight that both ends of its tube are one point: the boundary comes there
+/// from either.
+#[test]
+fn elbows_as_nets() {
+    let horn = turned(round_net(2.0, 2.0), 2);
+    let quarter = [(0.0, -PI), (0.0, PI), (PI / 2.0, PI), (PI / 2.0, -PI)];
+    let mut lp = path(2.0, 2.0, &quarter[..2]);
+    lp.extend(path(2.0, 2.0, &quarter[2..]));
+    for p in &mut lp {
+        if norm(*p) < 1e-9 {
+            *p = O;
+        }
+    }
+    // Between poles the direction tells which of the two parts it is.
+    let want = |turn: f64| part(2.0, 2.0, turn, [-PI, PI]);
+    for (lp, want) in [(back(lp.clone()), want(PI / 2.0)), (lp, want(1.5 * PI))] {
+        let m = fill(&net(horn.clone(), 0.0), &[lp], 0.0).unwrap();
+        assert!((area(&m) / want - 1.0).abs() < 0.012, "{} {want}", area(&m));
+    }
+}
+
+/// The surface z = x y: its lines are straight both ways, and only the twist between
+/// them bends it.
+#[test]
+fn twisted_nets() {
+    let at = |x: f64, y: f64| [x, y, x * y];
+    let sheet = NurbsSurface {
+        degree_u: 1,
+        degree_v: 1,
+        control_points: [-3.0, 3.0]
+            .map(|x| [-3.0, 3.0].map(|y| at(x, y)).to_vec())
+            .to_vec(),
+        weights: vec![vec![1.0; 2]; 2],
+        knots_u: vec![0.0, 0.0, 1.0, 1.0],
+        knots_v: vec![0.0, 0.0, 1.0, 1.0],
+    };
+    let n = 400;
+    let mid = |i: i32| -2.0 + 4.0 * (f64::from(i) + 0.5) / f64::from(n);
+    let cells = (0..n).flat_map(|i| (0..n).map(move |j| (mid(i), mid(j))));
+    let cell = (4.0 / f64::from(n)).powi(2);
+    let want: f64 = cells
+        .map(|(x, y)| cell * (1.0 + x * x + y * y).sqrt())
+        .sum();
+    // Its sides are straight, so its corners say it all.
+    let lp = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)].map(|(x, y)| at(x, y));
+    fills_round("a saddle", &net(sheet, 0.0), &[lp.to_vec()], want);
+}
+
+/// A coil whose turns touch, its seam along the line where they do: the points there
+/// lie on two turns at once.
+#[test]
+fn coils_that_touch_themselves() {
+    let (per, turns) = (100, 3);
+    let ring = turned(round_net(1.0, 1.0), 3);
+    // The tube around the helix at the angle `a`, from a ring's quarter in y = 0.
+    let place = |p: P3, i: usize| {
+        // The very same numbers where two turns touch.
+        let a = TAU * (i % per as usize) as f64 / f64::from(per);
+        let rho = 4.0 + p[0];
+        let up = 2.0 * i as f64 / f64::from(per);
+        [rho * a.cos(), rho * a.sin(), p[2] + up]
+    };
+    let count = (per * turns + 1) as usize;
+    let coil = NurbsSurface {
+        degree_u: 1,
+        degree_v: 2,
+        control_points: (0..count)
+            .map(|i| {
+                ring.control_points[0]
+                    .iter()
+                    .map(|p| place(*p, i))
+                    .collect()
+            })
+            .collect(),
+        weights: vec![ring.weights[0].clone(); count],
+        knots_u: unclamped(count, 1),
+        knots_v: ring.knots_v,
+    };
+    let rim = |i: usize| -> Vec<P3> {
+        (0..=64)
+            .map(|k| {
+                let t = TAU * f64::from(k % 64) / 64.0 - PI / 2.0;
+                place([1.0 + t.cos(), 0.0, t.sin()], i)
+            })
+            .collect()
+    };
+    let bottom = |i: usize| place([1.0, 0.0, -1.0], i);
+    let last = count - 1;
+    let mut lp = rim(0);
+    lp.extend((1..last).map(bottom));
+    lp.extend(back(rim(last)));
+    lp.extend((1..last).rev().map(bottom));
+    // By the tube's angle: the length along the helix's lines times the way round.
+    let n = 2000;
+    let want: f64 = (0..n)
+        .map(|k| {
+            let t = TAU * (f64::from(k) + 0.5) / f64::from(n);
+            let (rho, up) = (5.0 + t.cos(), 1.0 / PI);
+            (rho * rho + (up * t.sin()).powi(2)).sqrt() * TAU / f64::from(n)
+        })
+        .sum::<f64>()
+        * TAU
+        * f64::from(turns);
+    for lp in [lp.clone(), back(lp)] {
+        let m = fill(&net(coil.clone(), 0.0), &[lp], 0.0).unwrap();
+        assert!((area(&m) / want - 1.0).abs() < 0.012, "{} {want}", area(&m));
+        check_normals("a coil", &m);
+    }
+}
+
+/// A quarter of a tube that narrows to nothing, and a sheet with a line across it where
+/// its parameter all but stops: the curvature has no limit, but the cuts do.
+#[test]
+fn nets_bent_without_limit() {
+    let r = 0.5f64.sqrt();
+    let quarter = [([1.0, 0.0], 1.0), ([1.0, 1.0], r), ([0.0, 1.0], 1.0)];
+    // Its radius is (1 - x)^2.
+    let fillet = NurbsSurface {
+        degree_u: 2,
+        degree_v: 2,
+        control_points: [(0.0, 1.0), (0.5, 0.0), (1.0, 0.0)]
+            .map(|(x, rho)| {
+                let at = quarter.map(|(c, _)| [x, rho * c[0], rho * c[1]]);
+                at.to_vec()
+            })
+            .to_vec(),
+        weights: vec![quarter.map(|q| q.1).to_vec(); 3],
+        knots_u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        knots_v: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let n = 40;
+    let on = |x: f64, a: f64| {
+        let rho = (1.0 - x).powi(2);
+        [x, rho * a.cos(), rho * a.sin()]
+    };
+    let step = |i: i32| f64::from(i) / f64::from(n);
+    let mut lp: Vec<P3> = (0..=n).map(|i| on(0.0, PI / 2.0 * step(i))).collect();
+    lp.extend((1..n).map(|i| on(step(i), PI / 2.0)));
+    lp.push(X);
+    lp.extend((1..n).rev().map(|i| on(step(i), 0.0)));
+    let m = 10_000;
+    let want: f64 = (0..m)
+        .map(|i| {
+            let left = 1.0 - (f64::from(i) + 0.5) / f64::from(m);
+            PI / 2.0 * left.powi(2) * (1.0 + 4.0 * left * left).sqrt() / f64::from(m)
+        })
+        .sum();
+    let few = |s: NurbsSurface, lp: Vec<P3>| {
+        let m = fill(&net(s, 0.0), &[lp], 0.0).unwrap();
+        assert!(m.tri.len() < 5000, "{}", m.tri.len());
+        area(&m)
+    };
+    let got = few(fillet, lp);
+    assert!((got / want - 1.0).abs() < 0.012, "{got}, not {want}");
+
+    // A curve whose speed is next to nothing halfway, moved along an arc.
+    let curve = [[0.0, 0.0], [1.0, 1.0], [1e-9, 1.0], [1.0, 0.0]];
+    let arc = [[0.0, 0.0], [0.3, 0.5], [0.0, 1.0]];
+    let fold = NurbsSurface {
+        degree_u: 3,
+        degree_v: 2,
+        control_points: curve
+            .map(|c| arc.map(|d| [c[0] + d[0], c[1], d[1]]).to_vec())
+            .to_vec(),
+        weights: vec![vec![1.0; 3]; 4],
+        knots_u: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        knots_v: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let at = |t: f64, z: f64| {
+        let s = 1.0 - t;
+        let by = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+        let sum = |k: usize| curve.iter().zip(by).map(|(c, b)| c[k] * b).sum::<f64>();
+        [sum(0) + 0.6 * z * (1.0 - z), sum(1), z]
+    };
+    let mut lp: Vec<P3> = (0..n).map(|i| at(step(i), 0.0)).collect();
+    lp.extend((0..n).map(|i| at(1.0, step(i))));
+    lp.extend((0..n).map(|i| at(step(n - i), 1.0)));
+    lp.extend((0..n).map(|i| at(0.0, step(n - i))));
+    few(fold, lp);
+}
+
+/// The points of a straight side are each found on their own, a little off its line.
+#[test]
+fn shaken_sides() {
+    let ring = round_net(5.0, 2.0);
+    for seed in 0..300 {
+        let n = 10 + seed % 37;
+        let size = [1e-9, 1e-8, 3e-8, 1e-7][seed as usize % 4];
+        let shake = |i: i32| size * f64::from((i * 7919 + seed * 104_729) % 13 - 6) / 6.0;
+        let step = |i: i32| f64::from(i) / f64::from(n);
+        let (from, wide) = (0.013 * f64::from(seed), 0.3 + 0.01 * f64::from(seed));
+        let at = |a: f64, t: f64| on(5.0, 2.0, from + wide * a, 0.3 + t);
+        let mut lp: Vec<P3> = (0..n).map(|i| at(step(i), shake(i))).collect();
+        lp.extend((0..n).map(|i| at(1.0 + shake(i + 50), step(i))));
+        lp.extend((0..n).map(|i| at(step(n - i), 1.0 + shake(i + 100))));
+        lp.extend((0..n).map(|i| at(shake(i + 150), step(n - i))));
+        let m = fill(&net(ring.clone(), 0.0), std::slice::from_ref(&lp), 0.0).unwrap();
+        check_rim(&format!("{seed}"), &m, &[lp]);
+    }
+}
+
+#[test]
+fn refuses_bad_nets() {
+    let panel = patch(2.0, 3.0, [0.5, 1.5], [0.5, 1.5]);
+    let mut short = pipe(2.0);
+    short.knots_u.pop();
+    refuses(
+        "a knot short",
+        net(short, 0.0),
+        std::slice::from_ref(&panel),
+        Unfilled::Surface,
+    );
+    let off = panel
+        .iter()
+        .map(|p| [1.1 * p[0], 1.1 * p[1], p[2]])
+        .collect();
+    refuses(
+        "off the surface",
+        net(pipe(2.0), 0.0),
+        &[off],
+        Unfilled::OffSurface,
+    );
+    let eight = round(&[(0.5, 0.0), (1.0, 2.0), (1.0, 0.0), (0.5, 2.0)]);
+    refuses(
+        "an eight",
+        net(pipe(2.0), 0.0),
+        &[eight],
+        Unfilled::Crossing,
+    );
 }

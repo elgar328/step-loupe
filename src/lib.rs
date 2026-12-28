@@ -8,15 +8,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::Serialize;
 use step_io::model;
 use step_io::scene::{
-    ApprovalDate, Edge, Face, Feature, FeatureGeometry, GeometricSet, NurbsCurve, Person,
-    ProductDef, Rgb, Scene, SetElement, Solid, SurfaceKind, SurfaceModel, Transform, Vertex,
+    ApprovalDate, Edge, Face, Feature, FeatureGeometry, GeometricSet, NurbsCurve, NurbsSurface,
+    Person, ProductDef, Rgb, Scene, SetElement, Solid, Surface, SurfaceKind, SurfaceModel,
+    Transform, Vertex,
 };
 use step_io::{EntityKey, Orientation};
 use wasm_bindgen::prelude::*;
 
 mod tess;
 
-use tess::{dot, fill, mul, norm, sub, Carrier, FaceMesh, P3};
+use tess::{add, dot, fill, mul, norm, sub, Carrier, FaceMesh, P3};
 
 // ---------- 4x4 transforms (row-major, p' = M·p, column vectors) ----------
 
@@ -1374,6 +1375,9 @@ fn edge_lines(curves: Vec<(EntityKey, NurbsCurve)>, sag: f64, room: &mut usize) 
 /// A gap in a boundary is refused past this part of the boundary's size.
 const LOOP_GAP: f64 = 1e-2;
 
+/// The most offsets that may lie one over the other.
+const LAYERS: u32 = 16;
+
 /// Reads faces out of the model for `tess`.
 struct FaceReader<'a> {
     model: &'a model::StepModel,
@@ -1394,13 +1398,28 @@ impl<'a> FaceReader<'a> {
 
     /// The face's triangles, or why there are none.
     fn fill(&self, face: &Face<'_>, lines: &EdgeLines) -> Result<FaceMesh, &'static str> {
-        let carrier = self.carrier(face.surface().kind())?;
-        let round = matches!(carrier, Carrier::Round { .. });
+        let surface = face.surface();
+        let mut carrier = self.carrier(&surface, LAYERS)?;
+        let round = matches!(carrier, None | Some(Carrier::Round { .. }));
         let loops = face_loops(face, lines, round)?;
+        if carrier.is_none() {
+            let (basis, out) = match surface.kind() {
+                SurfaceKind::Offset(_) => self.basis(&surface, &loops, LAYERS),
+                _ => face.to_nurbs().map(|s| (s, 0.0)),
+            }
+            .ok_or("surface type not supported")?;
+            carrier = Some(Carrier::Net {
+                basis: Box::new(basis),
+                out,
+            });
+        }
+        let carrier = carrier.ok_or("surface type not supported")?;
         fill(&carrier, &loops, self.sag).map_err(tess::Unfilled::reason)
     }
 
-    fn carrier(&self, kind: SurfaceKind<'_>) -> Result<Carrier, &'static str> {
+    /// The surface by its frame, if it has one. Under more than `layers` offsets there
+    /// is none: a file can make an offset its own basis.
+    fn carrier(&self, surface: &Surface<'_>, layers: u32) -> Result<Option<Carrier>, &'static str> {
         let frame = |r| self.frame(r).ok_or("surface without a placement");
         let round = |at, major, minor, inner| {
             frame(at).map(|(o, z, x)| Carrier::Round {
@@ -1412,7 +1431,18 @@ impl<'a> FaceReader<'a> {
                 inner,
             })
         };
-        Ok(match kind {
+        Ok(Some(match surface.kind() {
+            // An offset of such a surface is one of its kind.
+            SurfaceKind::Offset(s) => {
+                let Some(layers) = layers.checked_sub(1) else {
+                    return Ok(None);
+                };
+                let basis = surface.basis_surface().map(|b| self.carrier(&b, layers));
+                match basis.transpose()?.flatten() {
+                    Some(basis) => offset(basis, s.distance),
+                    None => return Ok(None),
+                }
+            }
             SurfaceKind::Plane(s) => {
                 let (o, z, x) = frame(&s.position)?;
                 Carrier::Plane { o, z, x }
@@ -1432,7 +1462,93 @@ impl<'a> FaceReader<'a> {
             SurfaceKind::DegenerateToroidal(s) => {
                 round(&s.position, s.major_radius, s.minor_radius, !s.select_outer)?
             }
-            _ => return Err("surface type not supported"),
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The surface under an offset of a free-form one, and how far out that is.
+    fn basis(
+        &self,
+        surface: &Surface<'_>,
+        loops: &[Vec<P3>],
+        layers: u32,
+    ) -> Option<(NurbsSurface, f64)> {
+        match surface.kind() {
+            SurfaceKind::Offset(s) => {
+                let (basis, out) =
+                    self.basis(&surface.basis_surface()?, loops, layers.checked_sub(1)?)?;
+                Some((basis, out + s.distance))
+            }
+            SurfaceKind::LinearExtrusion(s) => Some((self.extruded(s, loops)?, 0.0)),
+            _ => Some((surface.to_nurbs()?, 0.0)),
+        }
+    }
+
+    /// An extruded curve as far as the face goes: `Face::to_nurbs` gives only the
+    /// face's own surface, not the one under its offset.
+    fn extruded(
+        &self,
+        s: &model::SurfaceOfLinearExtrusion,
+        loops: &[Vec<P3>],
+    ) -> Option<NurbsSurface> {
+        let model::CurveRef::BSplineCurveWithKnots(id) = &s.swept_curve else {
+            return None;
+        };
+        let curve = &self.model[*id];
+        let model::VectorRef::Vector(axis) = &s.extrusion_axis else {
+            return None;
+        };
+        let axis = &self.model[*axis];
+        // Backwards along its own direction the normal would turn round.
+        if axis.magnitude < 0.0 {
+            return None;
+        }
+        let model::DirectionRef::Direction(axis) = &axis.orientation else {
+            return None;
+        };
+        let xyz = |v: &[f64]| [0, 1, 2].map(|i| v.get(i).copied().unwrap_or(0.0));
+        let z = unit(xyz(&self.model[*axis].direction_ratios))?;
+        let points = curve.control_points_list.iter().map(|p| match p {
+            model::CartesianPointRef::CartesianPoint(p) => Some(xyz(&self.model[*p].coordinates)),
+            _ => None,
+        });
+        let points: Vec<P3> = points.collect::<Option<_>>()?;
+        let degree = usize::try_from(curve.degree).ok()?;
+        if degree > CURVE_MAX_DEGREE {
+            return None;
+        }
+        // As many knots as the points call for, whatever the file says.
+        let count = curve
+            .knot_multiplicities
+            .iter()
+            .try_fold(0usize, |sum, n| sum.checked_add(usize::try_from(*n).ok()?));
+        if count != points.len().checked_add(degree)?.checked_add(1) {
+            return None;
+        }
+        let knots: Vec<f64> = curve
+            .knots
+            .iter()
+            .zip(&curve.knot_multiplicities)
+            .flat_map(|(t, n)| std::iter::repeat_n(*t, usize::try_from(*n).unwrap_or(0)))
+            .collect();
+        let span = |points: &mut dyn Iterator<Item = &P3>| {
+            points.fold([f64::MAX, f64::MIN], |[lo, hi], p| {
+                let h = dot(*p, z);
+                [lo.min(h), hi.max(h)]
+            })
+        };
+        let (face, line) = (span(&mut loops.iter().flatten()), span(&mut points.iter()));
+        let ends = [face[0] - line[1], face[1] - line[0]].map(|h| mul(z, h));
+        Some(NurbsSurface {
+            degree_u: degree,
+            degree_v: 1,
+            weights: vec![vec![1.0; 2]; points.len()],
+            control_points: points
+                .iter()
+                .map(|p| ends.map(|e| add(*p, e)).to_vec())
+                .collect(),
+            knots_u: knots,
+            knots_v: vec![0.0, 0.0, 1.0, 1.0],
         })
     }
 
@@ -1467,6 +1583,20 @@ impl<'a> FaceReader<'a> {
             .or_else(|| square([0.0, 1.0, 0.0]))?;
         Some((xyz(&self.model[*at].coordinates), z, x))
     }
+}
+
+/// The surface `by` further out along its normal.
+fn offset(mut basis: Carrier, by: f64) -> Carrier {
+    match &mut basis {
+        Carrier::Plane { o, z, .. } => *o = add(*o, mul(*z, by)),
+        Carrier::Cylinder { r, .. } => *r += by,
+        // Along the axis: its radius where it is placed may be 0.
+        Carrier::Cone { o, z, half, .. } => *o = sub(*o, mul(*z, by / half.sin())),
+        // Within the axis' crossing the normal points into the tube.
+        Carrier::Round { minor, inner, .. } => *minor += if *inner { -by } else { by },
+        Carrier::Net { out, .. } => *out += by,
+    }
+    basis
 }
 
 fn unit(v: P3) -> Option<P3> {
@@ -1838,25 +1968,18 @@ mod tests {
     #[test]
     fn fills_the_sample() {
         let mut filled: BTreeMap<String, (usize, f64)> = BTreeMap::new();
-        let mut left = 0;
         for (kind, mesh) in faces(&sample()) {
-            match mesh {
-                Ok(m) => {
-                    let sum = filled.entry(kind).or_default();
-                    sum.0 += 1;
-                    let area = |t: &[u32; 3]| 0.5 * norm(turn(&m, *t));
-                    sum.1 += m.tri.iter().map(area).sum::<f64>();
-                }
-                Err(why) => {
-                    assert_eq!(why, "surface type not supported", "{kind}");
-                    left += 1;
-                }
-            }
+            let m = mesh.unwrap_or_else(|why| panic!("{kind}: {why}"));
+            let sum = filled.entry(kind).or_default();
+            sum.0 += 1;
+            let area = |t: &[u32; 3]| 0.5 * norm(turn(&m, *t));
+            sum.1 += m.tri.iter().map(area).sum::<f64>();
         }
-        assert_eq!(left, 4);
         let want = [
             ("Conical", 13, 34.172, 1e-3),
             ("Cylindrical", 67, 472.020, 1e-3),
+            // B-splines.
+            ("Other", 4, 2.52490, 1e-3),
             ("Plane", 62, 808.308, 1e-3),
             ("Spherical", 4, 0.26753, 1e-2),
             ("Toroidal", 6, 17.6370, 1e-2),
@@ -1932,6 +2055,152 @@ END-ISO-10303-21;
         // Pi (r1 + r2) times the slant, less the circles' chords.
         let want = 6.0 * std::f64::consts::PI;
         assert!((area - want).abs() < 1e-3 * want, "{area}");
+    }
+
+    /// A face whose boundary runs through the points, on the surface `#25`.
+    fn face_on(surface: &str, points: &[P3]) -> Result<FaceMesh, &'static str> {
+        let at = |p: &P3| format!("({:.12},{:.12},{:.12})", p[0], p[1], p[2]);
+        let n = points.len();
+        let mut lines = String::new();
+        for (i, p) in points.iter().enumerate() {
+            lines += &format!("#{}=CARTESIAN_POINT('',{});\n", 1000 + i, at(p));
+        }
+        let ids: Vec<_> = (0..=n).map(|i| format!("#{}", 1000 + i % n)).collect();
+        let knots: Vec<_> = (0..=n).map(|i| format!("{i}.")).collect();
+        lines += &format!(
+            "#90=B_SPLINE_CURVE_WITH_KNOTS('',1,({}),.UNSPECIFIED.,.T.,.F.,(2,{}2),({}),.UNSPECIFIED.);\n\
+             #91=VERTEX_POINT('',#1000);\n#92=EDGE_CURVE('',#91,#91,#90,.T.);\n\
+             #93=ORIENTED_EDGE('',*,*,#92,.T.);\n{surface}\n",
+            ids.join(","),
+            "1,".repeat(n - 1),
+            knots.join(","),
+        );
+        let text = CONE
+            .replace("(#19,#20,#21,#22)", "(#93)")
+            .replace("#25=CONICAL_SURFACE('',#5,1.,30.);\n", &lines);
+        let (model, _) = step_io::read(text.as_bytes()).expect("it reads");
+        let mut faces = faces(&model);
+        assert_eq!(faces.len(), 1);
+        faces.remove(0).1
+    }
+
+    /// The closed path round `0..=1` by `0..=1`, laid on a surface.
+    fn patch_on(at: impl Fn(f64, f64) -> P3) -> Vec<P3> {
+        let n = 50;
+        let f = |i: i32| f64::from(i) / f64::from(n);
+        let mut out: Vec<P3> = (0..n).map(|i| at(f(i), 0.0)).collect();
+        out.extend((0..n).map(|i| at(1.0, f(i))));
+        out.extend((0..n).map(|i| at(f(n - i), 1.0)));
+        out.extend((0..n).map(|i| at(0.0, f(n - i))));
+        out
+    }
+
+    #[test]
+    fn offsets() {
+        use std::f64::consts::PI;
+        let around = |rho: f64, a: f64, z: f64| [rho * a.cos(), rho * a.sin(), z];
+        let (sin, cos) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
+        // `CONE` stands its placement #5 on the origin.
+        let cone = |a: f64, h: f64| {
+            let rho = (2.0 + h) * sin / cos - 0.5 * cos;
+            around(rho, a, 2.0 + h + 0.5 * sin)
+        };
+        let round =
+            |major: f64| move |a: f64, t: f64| around(major + 2.0 * t.cos(), a, 2.0 * t.sin());
+        // The part of a tube within its crossing with the axis faces into the tube.
+        let lens = |a: f64, t: f64| around(1.0 + 1.5 * t.cos(), a, 1.5 * t.sin());
+        // The curve y = x^2 with the point 0.5 outside of it at each x, extruded.
+        let trough = |x: f64, z: f64| {
+            let x = 2.0 * x - 1.0;
+            let long = (1.0 + 4.0 * x * x).sqrt();
+            [x + 0.5 * 2.0 * x / long, x * x - 0.5 / long, z]
+        };
+        let n = 10_000;
+        let length: f64 = (0..n)
+            .map(|i| {
+                let at = |i: i32| trough(f64::from(i) / f64::from(n), 0.0);
+                dist3(at(i), at(i + 1))
+            })
+            .sum();
+        let ring = |major: f64| 2.0 * (major + 2.0 * 1f64.sin());
+        let cases = [
+            ("PLANE('',#5)", 1.0, patch_on(|x, y| [x, y, 1.0]), 1.0),
+            (
+                "CYLINDRICAL_SURFACE('',#5,1.)",
+                1.0,
+                patch_on(|a, z| around(2.0, a, z)),
+                2.0,
+            ),
+            // Placed at its apex, and taken inwards.
+            (
+                "CONICAL_SURFACE('',#5,0.,30.)",
+                -0.5,
+                patch_on(cone),
+                (2.5 * sin / cos - 0.5 * cos) / cos,
+            ),
+            (
+                "SPHERICAL_SURFACE('',#5,1.)",
+                1.0,
+                patch_on(round(0.0)),
+                ring(0.0),
+            ),
+            (
+                "TOROIDAL_SURFACE('',#5,5.,1.)",
+                1.0,
+                patch_on(round(5.0)),
+                ring(5.0),
+            ),
+            (
+                "DEGENERATE_TOROIDAL_SURFACE('',#5,1.,2.,.F.)",
+                0.5,
+                patch_on(|a, t| lens(a, PI - 0.3 + 0.6 * t)),
+                1.5 * (3.0 * 0.3f64.sin() - 0.6),
+            ),
+            (
+                "SURFACE_OF_LINEAR_EXTRUSION('',#41,#42)",
+                0.5,
+                patch_on(trough),
+                length,
+            ),
+        ];
+        let curve = "#41=B_SPLINE_CURVE_WITH_KNOTS('',2,(#43,#44,#45),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);\n\
+             #42=VECTOR('',#46,1.);\n#43=CARTESIAN_POINT('',(-1.,1.,0.));\n\
+             #44=CARTESIAN_POINT('',(0.,-1.,0.));\n#45=CARTESIAN_POINT('',(1.,1.,0.));\n\
+             #46=DIRECTION('',(0.,0.,1.));\n";
+        for (basis, by, lp, want) in cases {
+            let surface = format!("#25=OFFSET_SURFACE('',#40,{by:.1},.F.);\n#40={basis};\n{curve}");
+            let m = face_on(&surface, &lp).unwrap_or_else(|e| panic!("{basis}: {e}"));
+            let area: f64 = m.tri.iter().map(|t| 0.5 * norm(turn(&m, *t))).sum();
+            assert!(
+                (area / want - 1.0).abs() < 0.01,
+                "{basis}: {area} not {want}"
+            );
+        }
+
+        // A curve that says it is of a huge degree, or repeats a knot as often; an
+        // extrusion backwards.
+        let lp = patch_on(trough);
+        let huge = curve.replace("'',2,", "'',2000000000,");
+        for curve in [
+            huge.replace("(3,3)", "(3,2000000001)"),
+            curve.replace("(3,3)", "(3,2000000000)"),
+            curve.replace("#46,1.", "#46,-1."),
+        ] {
+            let surface = format!(
+                "#25=OFFSET_SURFACE('',#40,0.5,.F.);\n\
+                 #40=SURFACE_OF_LINEAR_EXTRUSION('',#41,#42);\n{curve}"
+            );
+            assert_eq!(
+                face_on(&surface, &lp).err(),
+                Some("surface type not supported")
+            );
+        }
+        // An offset of itself.
+        let surface = "#25=OFFSET_SURFACE('',#40,0.5,.F.);\n#40=OFFSET_SURFACE('',#25,0.5,.F.);\n";
+        assert_eq!(
+            face_on(surface, &lp).err(),
+            Some("surface type not supported")
+        );
     }
 
     /// A loop may list one edge any number of times: a few bytes for all its points.
@@ -2046,11 +2315,11 @@ END-ISO-10303-21;
         ];
         let mut seen = 0;
         for (kind, mesh) in faces(&sample()) {
-            let Ok(mut m) = mesh else { continue };
+            let mut m = mesh.expect("fills");
             // Slivers between a row and an edge line's chord may lean on a round one.
             let least = match kind.as_str() {
-                "Spherical" | "Toroidal" | "DegenerateToroidal" => 0.0,
-                _ => 0.5,
+                "Plane" | "Cylindrical" | "Conical" => 0.5,
+                _ => 0.0,
             };
             m.pos = m.pos.iter().map(|p| apply(&world, *p)).collect();
             m.nor = m.nor.iter().map(|n| apply_dir(&world, *n)).collect();

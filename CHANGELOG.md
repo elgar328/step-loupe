@@ -10,9 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Faces are filled and shaded, so a model reads as a solid shape instead of
-  lines alone. Planes, cylinders, cones, spheres and tori are filled for now;
-  any other face keeps its lines, the view's corner counts the faces left
-  unfilled, and a face's details say why.
+  lines alone. Surfaces of every kind are filled. A face whose boundary or
+  surface is faulty or far too large, or lies on a rare kind of offset, keeps
+  its lines; the view's corner counts the faces left unfilled, and a face's
+  details say why.
 - **Faces** in the view menu: **Shaded**, **See-through**, or **Off** for lines
   alone. The choice is remembered.
 

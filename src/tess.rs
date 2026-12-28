@@ -17,7 +17,11 @@
 //!
 //! A face is filled only when its boundary makes sense; `Unfilled` says why not.
 
+mod net;
+
+use net::{Beyond, Cuts, Laid, Patch};
 use std::collections::HashSet;
+use step_io::scene::NurbsSurface;
 
 pub type P3 = [f64; 3];
 
@@ -53,6 +57,11 @@ pub enum Carrier {
         major: f64,
         minor: f64,
         inner: bool,
+    },
+    /// Any other surface: the one `out` along the normal of a rational B-spline.
+    Net {
+        basis: Box<NurbsSurface>,
+        out: f64,
     },
 }
 
@@ -107,6 +116,9 @@ impl Unfilled {
 const TURN: f64 = std::f64::consts::TAU;
 /// Chart coordinates this close are one: radians, or by the face's size.
 const SNAP: f64 = 1e-9;
+/// Parameters found for points beside a B-spline surface are off by up to this, by the
+/// face's size.
+const SHAKE: f64 = 1e-7;
 /// How far the boundary may lie off the surface, by the face's size.
 const OFF: f64 = 1e-2;
 /// How near the apex a point is the apex, by the face's size.
@@ -131,6 +143,21 @@ pub fn fill(carrier: &Carrier, loops: &[Vec<P3>], sag: f64) -> Result<FaceMesh, 
         if loops.iter().all(|l| l.len() == 1) {
             size = 2.0 * (major.abs() + minor);
         }
+    }
+    if let Carrier::Net { basis, out } = carrier {
+        return match fill_net((basis, *out), loops, size, sag) {
+            // The flags may be wrong, as on a round surface.
+            Err(Unfilled::Side | Unfilled::Winding) => {
+                let back = |l: &Vec<P3>| l.iter().rev().copied().collect();
+                fill_net(
+                    (basis, *out),
+                    &loops.iter().map(back).collect::<Vec<_>>(),
+                    size,
+                    sag,
+                )
+            }
+            done => done,
+        };
     }
     let mut surface = Surface::new(carrier, loops).ok_or(Unfilled::Surface)?;
     if !(size.is_finite() && size > 0.0) {
@@ -163,23 +190,35 @@ pub fn fill(carrier: &Carrier, loops: &[Vec<P3>], sag: f64) -> Result<FaceMesh, 
             rows: [None; 2],
         }]
     };
+    let round = matches!(surface.shape, Shape::Round { .. });
+    mesh_of(&surface, &bands, loops.len(), size, round)
+}
+
+/// The triangles of the bands. `left` says that every loop has the face on its left.
+fn mesh_of(
+    surface: &Surface,
+    bands: &[Band],
+    loops: usize,
+    size: f64,
+    left: bool,
+) -> Result<FaceMesh, Unfilled> {
     let mut out = Out::default();
     let rows = bands.iter().flat_map(|b| b.rows).flatten().map(|r| r.0 + 1);
     out.rows.resize(rows.max().unwrap_or(0), Vec::new());
     let mut sides = Sides {
-        area: vec![[0.0; 2]; loops.len()],
+        area: vec![[0.0; 2]; loops],
         crossed: 0.0,
         level: Vec::new(),
     };
     let mut done = Vec::with_capacity(bands.len());
-    for band in &bands {
-        let mut chart = Chart::new(&surface, size, band);
+    for band in bands {
+        let mut chart = Chart::new(surface, size, band);
         let segs = chart.segments(&mut out, &band.raw);
         let strips = sweep(&chart, &segs, &mut sides)?;
         let corners = chart.corners(&mut out, &segs, &strips);
         done.push((chart, corners));
     }
-    sides.check(size, matches!(surface.shape, Shape::Round { .. }))?;
+    sides.check(size, left)?;
     // Every band's vertices first, so that a row is complete before either side of
     // it reads its vertices.
     for (chart, corners) in done {
@@ -189,6 +228,25 @@ pub fn fill(carrier: &Carrier, loops: &[Vec<P3>], sag: f64) -> Result<FaceMesh, 
         return Err(Unfilled::Empty);
     }
     Ok(out.mesh)
+}
+
+/// `fill` on a B-spline surface.
+fn fill_net(
+    (net, out): (&NurbsSurface, f64),
+    loops: &[Vec<P3>],
+    mut size: f64,
+    sag: f64,
+) -> Result<FaceMesh, Unfilled> {
+    if loops.iter().all(|l| l.len() == 1) {
+        size = extent(&net.control_points)? + 2.0 * out.abs();
+    }
+    if !(size.is_finite() && size > 0.0) {
+        return Err(Unfilled::Empty);
+    }
+    let laid = net::lay_out(net, out, loops, size, MOST)?;
+    let left = laid.by_flags;
+    let (surface, bands) = net_bands(laid, size, sag)?;
+    mesh_of(&surface, &bands, loops.len(), size, left)
 }
 
 /// The diagonal of the box around the loops.
@@ -228,6 +286,7 @@ enum Shape {
         minor: f64,
         base: f64,
     },
+    Net(Box<Patch>),
 }
 
 struct Surface {
@@ -247,6 +306,8 @@ impl Surface {
     /// None when the numbers describe no surface.
     fn new(carrier: &Carrier, loops: &[Vec<P3>]) -> Option<Surface> {
         let (o, z, x, shape) = match *carrier {
+            // It has no frame, and a layout of its own.
+            Carrier::Net { .. } => return None,
             Carrier::Plane { o, z, x } => (o, z, x, Shape::Plane),
             Carrier::Cylinder { o, z, x, r } => {
                 if !r.is_finite() || r <= 0.0 {
@@ -327,19 +388,29 @@ impl Surface {
 
     /// Whether `a` is an angle, so that a turn leads back to the start.
     fn turns(&self) -> bool {
-        !matches!(self.shape, Shape::Plane)
+        match &self.shape {
+            Shape::Plane => false,
+            Shape::Net(patch) => patch.closed[0],
+            _ => true,
+        }
     }
 
     /// The height of a turn, where `h` leads back to its start.
     fn rise(&self) -> Option<f64> {
-        match self.shape {
-            Shape::Round { major, minor, .. } if major > minor * (1.0 + 1e-9) => Some(TURN * minor),
+        match &self.shape {
+            Shape::Round { major, minor, .. } if *major > minor * (1.0 + 1e-9) => {
+                Some(TURN * minor)
+            }
+            Shape::Net(patch) if patch.closed[1] => Some(patch.rise),
             _ => None,
         }
     }
 
-    /// The surface's point at chart coordinates; only a round one is asked.
+    /// The surface's point at chart coordinates; only one with rows is asked.
     fn point(&self, a: f64, h: f64) -> P3 {
+        if let Shape::Net(patch) = &self.shape {
+            return patch.point(a, h);
+        }
         let Shape::Round { major, minor, base } = self.shape else {
             return self.o;
         };
@@ -358,6 +429,7 @@ impl Surface {
         let (px, py, pz) = (dot(d, self.x), dot(d, self.y), dot(d, self.z));
         let rho = px.hypot(py);
         let (away, a, h) = match self.shape {
+            Shape::Net(_) => return Err(Unfilled::Surface),
             Shape::Plane => (pz, px, py),
             Shape::Cylinder { r } => (rho - r, py.atan2(px), pz),
             Shape::Cone { sin, cos, side } => {
@@ -388,10 +460,13 @@ impl Surface {
     }
 
     fn normal(&self, a: f64, h: f64) -> P3 {
+        if let Shape::Net(patch) = &self.shape {
+            return patch.normal(a, h);
+        }
         let (s, c) = a.sin_cos();
         let out = add(mul(self.x, c), mul(self.y, s));
         match self.shape {
-            Shape::Plane => self.z,
+            Shape::Plane | Shape::Net(_) => self.z,
             Shape::Cylinder { .. } => out,
             Shape::Cone { sin, cos, .. } => sub(mul(out, cos), mul(self.z, sin)),
             Shape::Round { minor, base, .. } => {
@@ -401,11 +476,26 @@ impl Surface {
         }
     }
 
-    /// The length on the surface of a unit step in `a`, at height `h`.
-    fn across(&self, h: f64) -> f64 {
-        match self.shape {
+    /// The length on the surface of a unit step in `a`, by that of one in `h`.
+    fn slope(&self, a: f64, h: f64) -> f64 {
+        match &self.shape {
+            Shape::Net(patch) => {
+                let [along, up] = patch.stretch(a, h);
+                along / up.max(1e-6)
+            }
+            _ => self.across(a, h),
+        }
+    }
+
+    /// The area on the surface of a unit step in `a` and one in `h`.
+    fn across(&self, a: f64, h: f64) -> f64 {
+        match &self.shape {
+            Shape::Net(patch) => {
+                let [along, up] = patch.stretch(a, h);
+                along * up
+            }
             Shape::Plane => 1.0,
-            Shape::Cylinder { r } => r,
+            Shape::Cylinder { r } => *r,
             Shape::Cone { sin, .. } => h.abs() * sin,
             Shape::Round { major, minor, base } => {
                 (major + minor * ((h + base) / minor).cos()).abs()
@@ -585,12 +675,47 @@ fn one_turn(raw: Vec<Raw>) -> Vec<Raw> {
     out
 }
 
+/// The pieces cut where the coordinate `of` is one of `at`, which rise.
+fn split(
+    raw: Vec<Raw>,
+    at: &[f64],
+    of: fn(&mut Raw) -> &mut [f64; 2],
+) -> Result<Vec<Raw>, Unfilled> {
+    let mut out = Vec::with_capacity(raw.len() + 8);
+    for mut s in raw {
+        let [from, to] = *of(&mut s);
+        let first = at.partition_point(|c| *c <= from.min(to));
+        for &c in at[first..].iter().take_while(|c| **c < from.max(to)) {
+            let [from, to] = *of(&mut s);
+            let t = (c - from) / (to - from);
+            let mut rest = s;
+            let mid = |v: [f64; 2]| v[0] + (v[1] - v[0]) * t;
+            (s.a[1], s.h[1], s.p[1]) = (mid(s.a), mid(s.h), lerp(s.p[0], s.p[1], t));
+            of(&mut s)[1] = c;
+            (rest.a[0], rest.h[0], rest.p[0]) = (s.a[1], s.h[1], s.p[1]);
+            // On with the part that holds the places still to come.
+            if from < to {
+                (s, rest) = (rest, s);
+            }
+            out.push(rest);
+            if out.len() > 2 * MOST {
+                return Err(Unfilled::Vast);
+            }
+        }
+        out.push(s);
+    }
+    Ok(out)
+}
+
 // ---------- a round surface: rows and bands ----------
 
 /// Angles this close are one: on a large surface, by its radius.
 fn turn_snap(surface: &Surface, size: f64) -> f64 {
-    match surface.shape {
+    match &surface.shape {
         Shape::Round { major, minor, .. } => SNAP.min(SNAP * size / (major + minor)),
+        Shape::Net(patch) if patch.closed[0] => SNAP.min(SNAP * size / patch.unit),
+        // There `a` is a length.
+        Shape::Net(_) => SNAP * size,
         _ => SNAP,
     }
 }
@@ -709,6 +834,21 @@ fn mark_seams(raw: &mut [Raw]) {
     }
 }
 
+/// The middle of the widest gap that the sorted `hs` leave between `lo` and `hi`, or
+/// `h` if there is none.
+fn clear_of(hs: &[f64], h: f64, [lo, hi]: [f64; 2]) -> f64 {
+    let i = hs.partition_point(|v| *v < lo);
+    let mut best = (0.0, h);
+    let mut from = lo;
+    for v in hs[i..].iter().copied().take_while(|v| *v < hi).chain([hi]) {
+        if v - from > best.0 {
+            best = (v - from, 0.5 * (from + v));
+        }
+        from = v;
+    }
+    best.1
+}
+
 /// The heights that cut a face lying from `bottom` to `top` into about `n` even
 /// steps, each moved between the boundary's points. Where the face does not reach
 /// there are none.
@@ -742,17 +882,7 @@ fn place_rows(
         if h > last + high && !face.inside(h, closed) {
             break;
         }
-        let (lo, hi) = (h - 0.3 * high, h + 0.3 * high);
-        let i = hs.partition_point(|v| *v < lo);
-        let mut best = (0.0, h);
-        let mut from = lo;
-        for v in hs[i..].iter().copied().take_while(|v| *v < hi).chain([hi]) {
-            if v - from > best.0 {
-                best = (v - from, 0.5 * (from + v));
-            }
-            from = v;
-        }
-        rows.push(best.1);
+        rows.push(clear_of(&hs, h, [h - 0.3 * high, h + 0.3 * high]));
         if rows.len() > MOST {
             return Err(Unfilled::Vast);
         }
@@ -903,17 +1033,90 @@ fn round_bands(
     let steps = (top - bottom) / (minor * step(minor, least, sag));
     let closed = rise.is_some();
     let rows = place_rows(&raw, &face, [bottom, top], steps.ceil().max(3.0), closed)?;
-    let count = rows.len() - 1;
-    let (bands, mut passes) = cut_at_rows(&raw, &rows, closed)?;
-    let snap = turn_snap(surface, size);
     let wide = TURN / (TURN / step(major + minor, least, sag)).ceil();
+    let known = |h: f64| (face.a, face.inside(h, closed));
+    bands_between(surface, &raw, &rows, size, &Ticks::Even(wide), known, true)
+}
+
+/// Where a row's part inside the face is cut.
+enum Ticks {
+    /// Every so far.
+    Even(f64),
+    At(Vec<f64>),
+}
+
+impl Ticks {
+    /// About how many there are between two places.
+    fn count(&self, from: f64, to: f64) -> f64 {
+        match self {
+            Ticks::Even(wide) => (to - from) / wide,
+            Ticks::At(all) => {
+                let before = |to: f64| all.partition_point(|t| *t < to);
+                before(to).saturating_sub(before(from)) as f64
+            }
+        }
+    }
+
+    /// Those between two places, none close to either.
+    fn between(&self, from: f64, to: f64) -> Vec<f64> {
+        match self {
+            Ticks::Even(wide) => {
+                let mut out = Vec::new();
+                let mut k = (from / wide + 0.3).ceil();
+                while k * wide < to - 0.3 * wide {
+                    out.push(k * wide);
+                    k += 1.0;
+                }
+                out
+            }
+            Ticks::At(all) => {
+                let i = all.partition_point(|t| *t <= from);
+                let j = all.partition_point(|t| *t < to);
+                let mut some = &all[i.min(j)..j];
+                // The first and last give way to the ends when these are nearer to them
+                // than a third of the step beyond.
+                while let [first, rest @ ..] = some {
+                    let next = rest.first().copied().unwrap_or(to);
+                    if first - from >= 0.3 * (next - first) {
+                        break;
+                    }
+                    some = rest;
+                }
+                while let [rest @ .., last] = some {
+                    let next = rest.last().copied().unwrap_or(from);
+                    if to - last >= 0.3 * (last - next) {
+                        break;
+                    }
+                    some = rest;
+                }
+                some.to_vec()
+            }
+        }
+    }
+}
+
+/// The face between the rows, each band with the pieces of its two rows inside the
+/// face. `known` tells a place on a row and whether it is inside. With `vote` the
+/// seams must lie in the face.
+fn bands_between(
+    surface: &Surface,
+    raw: &[Raw],
+    rows: &[f64],
+    size: f64,
+    ticks: &Ticks,
+    known: impl Fn(f64) -> (Option<f64>, bool),
+    vote: bool,
+) -> Result<Vec<Band>, Unfilled> {
+    let closed = surface.rise().is_some();
+    let count = rows.len() - 1;
+    let (bands, mut passes) = cut_at_rows(raw, rows, closed)?;
+    let snap = turn_snap(surface, size);
     let mut cells = 0;
     let mut lines = Vec::with_capacity(count + 1);
     for (i, list) in passes.iter_mut().enumerate() {
         let h = rows[i];
         without_seams(list, 2.0 * snap);
-        let known = (face.a, face.inside(h, closed));
-        let pieces = row_pieces(surface, h, list, known, wide, MOST - cells)?;
+        let pieces = row_pieces(surface, h, list, known(h), ticks, MOST - cells)?;
         cells += pieces.len();
         lines.push(pieces);
     }
@@ -924,7 +1127,7 @@ fn round_bands(
             votes[usize::from(seam_inside(s, band, line, 4.0 * snap))] += 1;
         }
     }
-    if votes[0] > votes[1] {
+    if vote && votes[0] > votes[1] {
         return Err(Unfilled::Side);
     }
     Ok(bands
@@ -941,6 +1144,179 @@ fn round_bands(
         })
         .filter(|b| !b.raw.is_empty())
         .collect())
+}
+
+/// A B-spline face cut into bands, or whole if straight lines cross it one way.
+fn net_bands(laid: Laid, size: f64, sag: f64) -> Result<(Surface, Vec<Band>), Unfilled> {
+    let Laid {
+        mut patch,
+        mut raw,
+        by_flags,
+    } = laid;
+    mark_seams(&mut raw);
+    // Closed directions start where the boundary has no points.
+    let mut start = [0.0; 2];
+    if patch.closed[0] {
+        start[0] = widest_gap(raw.iter().map(|s| s.a[0]).collect(), TURN).rem_euclid(TURN);
+    }
+    let rise = patch.closed[1].then_some(patch.rise);
+    if let Some(turn) = rise {
+        start[1] = widest_gap(raw.iter().map(|s| s.h[0]).collect(), turn).rem_euclid(turn);
+    }
+    patch.shift(start);
+    for s in &mut raw {
+        s.a = s.a.map(|a| a - start[0]);
+        s.h = s.h.map(|h| h - start[1]);
+    }
+    let surface = |patch: Patch| Surface {
+        o: [0.0; 3],
+        x: [1.0, 0.0, 0.0],
+        y: [0.0, 1.0, 0.0],
+        z: [0.0, 0.0, 1.0],
+        shape: Shape::Net(Box::new(patch)),
+    };
+    let mut raw = if patch.closed[0] {
+        one_turn(raw)
+    } else {
+        raw.into_iter().map(Raw::rightward).collect()
+    };
+    if let Some(turn) = rise {
+        for s in &mut raw {
+            let k = (s.h[0].min(s.h[1]) / turn).floor() * turn;
+            s.h = s.h.map(|h| (h - k).max(0.0));
+        }
+    }
+    let turn = patch.closed[0].then_some(TURN);
+    level(&mut raw, SHAKE * size / patch.unit, turn);
+    let ends = |of: fn(&Raw) -> [f64; 2]| {
+        let all = raw.iter().flat_map(of);
+        all.fold([f64::INFINITY, f64::NEG_INFINITY], |e, v| {
+            [e[0].min(v), e[1].max(v)]
+        })
+    };
+    let mut a = ends(|s| s.a);
+    if patch.closed[0] {
+        a = [0.0, TURN];
+    }
+    let mut h = ends(|s| s.h);
+    let poles = patch.poles();
+    if let Some(turn) = rise {
+        h = [0.0, turn];
+    } else {
+        for e in 0..2 {
+            if patch.ends[e] == Beyond::Pole {
+                h[e] = poles[e];
+            }
+        }
+    }
+    if !(a[1] > a[0] && h[1] > h[0]) {
+        return Err(Unfilled::Empty);
+    }
+    let (cuts, finer) = net::cuts(&patch, [a, h], sag);
+    let least = if patch.closed[1] { 3.0 } else { 1.0 };
+    let [by_a, by_h]: [Cuts; 2] = cuts;
+    // A crease keeps its two normals apart: the boundary gets a point just before it.
+    raw = split(raw, &by_a.beside_creases(a), |s| &mut s.a)?;
+    raw = split(raw, &by_h.beside_creases(h), |s| &mut s.h)?;
+    let inner = by_h.places(h[0], h[1], finer, least)?;
+    if patch.ends == [Beyond::Out; 2] && rise.is_none() && inner.is_empty() {
+        let band = Band {
+            raw,
+            rows: [None; 2],
+        };
+        return Ok((surface(patch), vec![band]));
+    }
+    // Rows between the boundary's points, and past them where nothing follows.
+    let mut hs: Vec<f64> = raw
+        .iter()
+        .flat_map(|s| s.h)
+        .map(|v| {
+            if rise.is_some() && v > h[1] {
+                v - h[1]
+            } else {
+                v
+            }
+        })
+        .collect();
+    hs.sort_by(f64::total_cmp);
+    let past = 1e-3 * (h[1] - h[0]);
+    let mut rows = vec![h[0]];
+    for (i, v) in inner.iter().enumerate() {
+        let below = if i == 0 { h[0] } else { inner[i - 1] };
+        let above = inner.get(i + 1).copied().unwrap_or(h[1]);
+        rows.push(clear_of(
+            &hs,
+            *v,
+            [v - 0.3 * (v - below), v + 0.3 * (above - v)],
+        ));
+    }
+    rows.push(h[1]);
+    if rise.is_none() {
+        let last = rows.len() - 1;
+        for (e, i) in [(0, 0), (1, last)] {
+            let out = if e == 0 { -past } else { past };
+            if patch.ends[e] == Beyond::Out {
+                rows[i] += out;
+            } else {
+                // Rounding may put a point past the pole.
+                for s in &mut raw {
+                    s.h = s.h.map(|v| {
+                        if e == 0 {
+                            v.max(h[0] + 1e-3 * past)
+                        } else {
+                            v.min(h[1] - 1e-3 * past)
+                        }
+                    });
+                }
+            }
+        }
+    }
+    let ends = patch.ends;
+    let open = !patch.closed[0];
+    let surface = surface(patch);
+    let mut face = Upright::find(&raw, rise_snap(&surface, size), rise);
+    if !by_flags {
+        // The face is a change of side away from where nothing of it can be.
+        let n = face.at.len();
+        if !open && ends == [Beyond::Out; 2] && n % 2 == 1 {
+            return Err(Unfilled::Winding);
+        }
+        for (i, s) in face.at.iter_mut().enumerate() {
+            s.1 = if ends[0] == Beyond::Out {
+                i % 2 == 0
+            } else {
+                (n - 1 - i) % 2 == 1
+            };
+        }
+    }
+    let known = |h: f64| {
+        if open {
+            (Some(f64::NEG_INFINITY), false)
+        } else {
+            (face.a, face.inside(h, rise.is_some()))
+        }
+    };
+    let ticks = Ticks::At(by_a.places(a[0], a[1], finer, if open { 1.0 } else { 3.0 })?);
+    let bands = bands_between(&surface, &raw, &rows, size, &ticks, known, by_flags)?;
+    Ok((surface, bands))
+}
+
+/// Make places along `a` equal that differ by `off` at most: a side of a face that runs
+/// straight up stays one, though each of its points was found on its own. Around a
+/// closed direction, a `turn` long, none of them is moved onto its start or away from it.
+fn level(raw: &mut [Raw], off: f64, turn: Option<f64>) {
+    let place = |v: f64| turn.map_or(v, |turn| v.rem_euclid(turn));
+    let mut all: Vec<f64> = raw.iter().flat_map(|s| s.a).map(place).collect();
+    all.sort_by(f64::total_cmp);
+    let off = turn.map_or(off, |turn| {
+        let near = all.iter().map(|v| v.min(turn - v));
+        off.min(0.5 * near.filter(|d| *d > 0.0).fold(turn, f64::min))
+    });
+    all.dedup_by(|b, a| *b - *a <= off);
+    for v in raw.iter_mut().flat_map(|s| &mut s.a) {
+        let at = place(*v);
+        *v += all[all.partition_point(|a| *a <= at).max(1) - 1] - at;
+    }
 }
 
 /// Whether a seam's piece lies in the face: `line` is the face's part of the row
@@ -978,7 +1354,7 @@ fn without_seams(list: &mut Vec<Pass>, snap: f64) {
     *list = out;
 }
 
-/// The parts of a row inside the face, in steps of at most `wide`. `known` is a
+/// The parts of a row inside the face, cut at the `ticks`. `known` is a
 /// place on it and whether that is inside, if some piece of the boundary tells.
 /// More than `most` of them are refused before they are made.
 fn row_pieces(
@@ -986,24 +1362,22 @@ fn row_pieces(
     h: f64,
     passes: &[Pass],
     known: (Option<f64>, bool),
-    wide: f64,
+    ticks: &Ticks,
     most: usize,
 ) -> Result<Vec<Raw>, Unfilled> {
     let mut out = Vec::new();
     let end = |a: f64| (a, h, surface.point(a, h));
     let mut run = |from: (f64, f64, P3), to: (f64, f64, P3)| {
-        if (to.0 - from.0) / wide + 2.0 > (most - out.len()) as f64 {
+        if ticks.count(from.0, to.0) + 2.0 > (most - out.len()) as f64 {
             return Err(Unfilled::Vast);
         }
         let mut last = from;
-        let mut k = (from.0 / wide + 0.3).ceil();
-        while k * wide < to.0 - 0.3 * wide {
-            let next = end(k * wide);
-            if next.0 > last.0 {
+        for a in ticks.between(from.0, to.0) {
+            if a > last.0 {
+                let next = end(a);
                 out.push(Raw::new(last, next, NO_LOOP));
                 last = next;
             }
-            k += 1.0;
         }
         out.push(Raw::new(last, to, NO_LOOP));
         Ok(())
@@ -1381,7 +1755,7 @@ impl<'a> Chart<'a> {
                 ears(
                     &mut out.mesh,
                     ring,
-                    self.surface.across(0.5 * (l[0].0 + r[0].0)),
+                    self.surface.slope(0.5 * (al + ar), 0.5 * (l[0].0 + r[0].0)),
                 );
                 continue;
             }
@@ -1472,7 +1846,7 @@ fn sweep(chart: &Chart<'_>, segs: &[Seg], sides: &mut Sides) -> Result<Vec<Strip
     for c in 0..cols.len() - 1 {
         let (left, right) = (cols[c], cols[c + 1]);
         let mid = 0.5 * (left + right);
-        let width = |h: f64| (right - left) * chart.surface.across(h);
+        let width = |h: f64| (right - left) * chart.surface.across(mid, h);
         active.retain(|&s| segs[s].c[1] > c);
         while next < segs.len() && segs[next].c[0] == c {
             active.push(next);
@@ -1579,22 +1953,27 @@ fn finite(p: &P3) -> bool {
     p.iter().all(|c| c.is_finite())
 }
 
+#[inline(always)]
 pub fn sub(a: P3, b: P3) -> P3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
+#[inline(always)]
 pub fn add(a: P3, b: P3) -> P3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
+#[inline(always)]
 pub fn mul(a: P3, s: f64) -> P3 {
-    a.map(|c| c * s)
+    [a[0] * s, a[1] * s, a[2] * s]
 }
 
+#[inline(always)]
 pub fn dot(a: P3, b: P3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+#[inline(always)]
 pub fn cross(a: P3, b: P3) -> P3 {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -1603,10 +1982,12 @@ pub fn cross(a: P3, b: P3) -> P3 {
     ]
 }
 
+#[inline(always)]
 pub fn norm(a: P3) -> f64 {
     dot(a, a).sqrt()
 }
 
+#[inline(always)]
 fn lerp(a: P3, b: P3, t: f64) -> P3 {
     add(mul(a, 1.0 - t), mul(b, t))
 }
