@@ -175,9 +175,12 @@ pub fn fill(carrier: &Carrier, loops: &[Vec<P3>], sag: f64) -> Result<FaceMesh, 
         };
     }
     let mut surface = Surface::new(carrier, loops).ok_or(Unfilled::Surface)?;
-    if !(size.is_finite() && size > 0.0) {
-        return Err(Unfilled::Empty);
+    // Points alone bound nothing on the other surfaces.
+    let points = !loops.is_empty() && loops.iter().all(|l| l.len() == 1);
+    if points && !matches!(carrier, Carrier::Round { .. }) {
+        return Err(Unfilled::Apex);
     }
+    measurable(size)?;
     let mut raw = boundary(&surface, carrier, loops, size)?;
     // Past the axis a torus's own normal turns round, and left with it.
     let turned = match (carrier, &surface.shape) {
@@ -256,13 +259,19 @@ fn fill_net(
     if loops.iter().all(|l| l.len() == 1) {
         size = extent(&net.control_points)? + 2.0 * out.abs();
     }
-    if !(size.is_finite() && size > 0.0) {
-        return Err(Unfilled::Empty);
-    }
+    measurable(size)?;
     let laid = net::lay_out(net, out, loops, size, MOST)?;
     let left = laid.by_flags;
     let (surface, bands) = net_bands(laid, size, sag)?;
     mesh_of(&surface, &bands, loops, size, left)
+}
+
+/// Whether a face has a size that can be reckoned with.
+fn measurable(size: f64) -> Result<(), Unfilled> {
+    if !size.is_finite() {
+        return Err(Unfilled::Surface);
+    }
+    (size > 0.0).then_some(()).ok_or(Unfilled::Empty)
 }
 
 /// How far a loop of this size may miss what it should meet `at` some points, and never
@@ -291,7 +300,7 @@ fn goes_round(lp: &[P3]) -> f64 {
     0.5 * norm(around.fold([0.0; 3], add))
 }
 
-/// The diagonal of the box around the loops.
+/// The diagonal of the box around the loops, 0 without any.
 fn extent<L: AsRef<[P3]>>(loops: impl AsRef<[L]>) -> Result<f64, Unfilled> {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
@@ -304,7 +313,11 @@ fn extent<L: AsRef<[P3]>>(loops: impl AsRef<[L]>) -> Result<f64, Unfilled> {
             hi[k] = hi[k].max(p[k]);
         }
     }
-    Ok(norm(sub(hi, lo)))
+    if lo[0] > hi[0] {
+        return Ok(0.0);
+    }
+    let size = norm(sub(hi, lo));
+    size.is_finite().then_some(size).ok_or(Unfilled::OffSurface)
 }
 
 // ---------- the surface and its chart coordinates ----------
@@ -651,7 +664,7 @@ fn boundary(
             walk.push((a, h, lp[i % n]));
         }
         let (Some(&head), Some(&tail)) = (walk.first(), walk.last()) else {
-            return Err(Unfilled::Empty);
+            return Err(Unfilled::Apex);
         };
         raw.extend(walk.windows(2).map(|w| Raw::new(w[0], w[1], li)));
         if through.is_some() {

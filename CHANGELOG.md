@@ -12,8 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Faces are filled and shaded, so a model reads as a solid shape instead of
   lines alone. Surfaces of every kind are filled. A face whose boundary or
   surface is faulty or far too large, or lies on a rare kind of offset, keeps
-  its lines; the view's corner counts the faces left unfilled, and a face's
-  details say why.
+  its lines; the view's corner counts the faces left unfilled, save those
+  that have no area, and a face's details say why.
 - While a file opens, the view lists the steps it goes through and how far the
   one at hand has come.
 - **Faces** in the view menu: **Shaded**, **See-through**, or **Off** for lines

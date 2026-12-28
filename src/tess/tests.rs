@@ -718,6 +718,28 @@ fn refuses_faces_without_area() {
     refuses("a line", plane(), &[line], Unfilled::Empty);
     let dot = vec![O, O];
     refuses("a point", plane(), &[dot], Unfilled::Empty);
+    // No area is said of nothing else: these are faces that lack something.
+    let dot = vec![[1.0, 0.0, 0.0]];
+    refuses("a point alone", plane(), &[dot], Unfilled::Apex);
+    refuses("the apex alone", cone(), &[vec![O]], Unfilled::Apex);
+    let dot = vec![[1.0, 0.0, 1.0]];
+    refuses(
+        "a point on a net",
+        net(pipe(1.0), 0.0),
+        &[dot],
+        Unfilled::Apex,
+    );
+    let rim = ring(2.0 * HALF.tan(), 2.0, 0.0);
+    refuses(
+        "two at the apex",
+        cone(),
+        &[rim, vec![O, O]],
+        Unfilled::Apex,
+    );
+    let huge = flat(&[(-1e308, 0.0), (1e308, 0.0), (0.0, 1e308)]);
+    refuses("huge", plane(), &[huge], Unfilled::OffSurface);
+    refuses("huge ring", round_of(1e308, 1e307), &[], Unfilled::Surface);
+    refuses("far out", net(pipe(1.0), 1e308), &[], Unfilled::Surface);
 }
 
 // ---------- round surfaces ----------

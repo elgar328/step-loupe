@@ -767,7 +767,7 @@ pub(super) fn lay_out(
     }
     let by_flags = closed == [true; 2] || patch.poled;
     if raw.is_empty() && !(by_flags && (closed[0] || closed[1])) {
-        return Err(Unfilled::Empty);
+        return Err(Unfilled::Apex);
     }
     Ok(Laid {
         patch,

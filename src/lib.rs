@@ -634,7 +634,7 @@ fn repeated(roots: Vec<ProductDef<'_>>) -> HashSet<EntityKey> {
 struct Body {
     number: u32,
     nodes: Vec<i64>,
-    /// Faces in it, and how many of them are filled.
+    /// Faces in it, and how many of them are filled or have nothing to fill.
     faces: [u64; 2],
     /// Triangles each place counts as.
     drawn: usize,
@@ -664,7 +664,7 @@ struct Builder<'a> {
     bodies: HashMap<EntityKey, Rc<Body>>,
     /// How many of those hold anything: they are numbered from 1.
     numbered: u32,
-    /// Faces placed, and how many of them are filled.
+    /// Faces placed, and how many of them are filled or have nothing to fill.
     faces: [u64; 2],
     /// Bytes that may still go to the page, or be kept for it.
     room: usize,
@@ -1258,7 +1258,11 @@ impl<'a> Builder<'a> {
                 });
                 self.draw(fid, FACE, vertices, m.tri.iter().flatten().copied());
             }
-            Err(why) => fmeta.push(kv("filled", &format!("no ({why})"))),
+            Err(why) => {
+                // Between two copies of one line nothing is missing.
+                self.faces[1] += u64::from(why == tess::Unfilled::Empty.reason());
+                fmeta.push(kv("filled", &format!("no ({why})")));
+            }
         }
         // A model too large to show ends with the room, not with the faces.
         self.progress.reach(ROOM - self.room, ROOM);
@@ -2768,6 +2772,70 @@ END-ISO-10303-21;
         };
         let (count, size) = measure(&[(0, 1, &[])]);
         assert_eq!(measure(&[(0, 1, &[]), (1, 2, &near)]), (count + 1, size));
+    }
+
+    /// A face between two copies of one line lacks nothing.
+    #[test]
+    fn nothing_to_fill() {
+        let text = plate(&[[0., 0., 0.], [3., 0., 0.]], &[(0, 1, &[]), (1, 0, &[])]);
+        assert_eq!(only(&text).err(), Some("no area"));
+        // One that is refused for another reason does count.
+        let points = [[0., 0., 0.], [3., 0., 0.], [3., 4., 0.]];
+        let open = plate(&points, &[(0, 1, &[]), (1, 2, &[])]);
+        for (text, done, why) in [(text, 1, "no area"), (open, 0, "gap in the boundary")] {
+            // The same part once, and twice.
+            for uses in [1, 2] {
+                let mut more = String::from(
+                    "#80=APPLICATION_CONTEXT('');\n\
+                     #81=PRODUCT_CONTEXT('',#80,'mechanical');\n\
+                     #82=PRODUCT_DEFINITION_CONTEXT('part definition',#80,'design');\n\
+                     #88=SHAPE_REPRESENTATION('',(#5),#35);\n",
+                );
+                for (n, rep) in [(60, 36), (70, 88)] {
+                    more += &format!(
+                        "#{n}=PRODUCT('{n}','{n}','',(#81));\n\
+                         #{}=PRODUCT_DEFINITION_FORMATION('','',#{n});\n\
+                         #{}=PRODUCT_DEFINITION('','',#{},#82);\n\
+                         #{}=PRODUCT_DEFINITION_SHAPE('','',#{});\n\
+                         #{}=SHAPE_DEFINITION_REPRESENTATION(#{},#{rep});\n",
+                        n + 1,
+                        n + 2,
+                        n + 1,
+                        n + 3,
+                        n + 2,
+                        n + 4,
+                        n + 3,
+                    );
+                }
+                for i in 0..uses {
+                    let n = 300 + 10 * i;
+                    more += &format!(
+                        "#{n}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{i}','','',#72,#62,$);\n\
+                         #{}=PRODUCT_DEFINITION_SHAPE('','',#{n});\n\
+                         #{}=ITEM_DEFINED_TRANSFORMATION('','',#5,#5);\n\
+                         #{}=(REPRESENTATION_RELATIONSHIP('','',#36,#88)\
+                         REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{})\
+                         SHAPE_REPRESENTATION_RELATIONSHIP());\n\
+                         #{}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{},#{});\n",
+                        n + 1,
+                        n + 2,
+                        n + 3,
+                        n + 2,
+                        n + 4,
+                        n + 3,
+                        n + 1,
+                    );
+                }
+                let end = "ENDSEC;\nEND-ISO";
+                let text = text.replace(end, &format!("{more}{end}"));
+                build(&text, ROOM, DRAWN, |_, b| {
+                    assert_eq!(b.faces, [uses, done * uses]);
+                    assert!(rows(b).iter().all(|r| r.1 != FACE));
+                    let tree = std::str::from_utf8(&b.json.buf).expect("text");
+                    assert!(tree.contains(&format!("no ({why})")), "{tree}");
+                });
+            }
+        }
     }
 
     /// An assembly: the part `#200` holds `#210` twice, the second time turned about
