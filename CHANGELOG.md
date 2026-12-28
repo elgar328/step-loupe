@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An edge whose curve is next to nothing beside the way between its ends is drawn
+  as the line it is, not as a dashed red one.
 - The view menu scrolls on a small screen instead of being cut off.
 - A damaged or hostile file can no longer use up the browser's memory. A model
   too large to show opens in part, and the view and the warnings say so.

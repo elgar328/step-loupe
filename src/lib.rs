@@ -1927,7 +1927,7 @@ const CURVE_MAX_DEGREE: usize = 25; // step-io's to_nurbs gives degrees 1–25
 
 /// Every edge's curve as a NURBS, by edge, and the diagonal of the box around
 /// every curve's control points, which holds every curve drawn (0 when there
-/// are none). Thousands of edges may lie on one long curve: when the curves alone
+/// are none) but the lines of `short_edge`. Thousands of edges may lie on one long curve: when the curves alone
 /// take all the `room`, none is left. Calls `each` at every edge.
 fn edge_curves(
     scene: &Scene<'_>,
@@ -1950,8 +1950,12 @@ fn edge_curves(
     };
     for edge in scene.all_edges() {
         each();
-        if let Some(nc) = edge.to_nurbs() {
+        let own = edge.to_nurbs();
+        // A line in place of a curve is as fine at any size.
+        if let Some(nc) = &own {
             add(&nc.control_points);
+        }
+        if let Some(nc) = own.or_else(|| short_edge(&edge)) {
             // Each point with its weight and knot, 40 bytes.
             left = left.saturating_sub(nc.control_points.len().saturating_mul(40));
             if left == 0 {
@@ -1972,6 +1976,33 @@ fn edge_curves(
     }
     let size = if lo[0] > hi[0] { 0.0 } else { dist3(lo, hi) };
     (curves, size)
+}
+
+/// The straight line between an edge's vertices, if its curve is no more than that.
+/// Files hold curves far shorter than their vertices are apart, a thousandth of a
+/// millimetre against a tenth; both vertices then lie nearest to one end.
+fn short_edge(edge: &Edge<'_>) -> Option<NurbsCurve> {
+    let (a, b) = (edge.start()?.point()?.xyz(), edge.end()?.point()?.xyz());
+    let long = dist3(a, b);
+    if !(long.is_finite() && long > 0.0) {
+        return None;
+    }
+    let curve = edge.curve().to_nurbs()?;
+    // With these it keeps within its control points.
+    if !curve.weights.iter().all(|w| *w > 0.0) {
+        return None;
+    }
+    let beside = |a: P3, b: P3, far: f64| {
+        let mut points = curve.control_points.iter();
+        points.all(|p| point_segment_dist(*p, a, b) <= far * long)
+    };
+    let short = beside(a, a, tess::LOOSE) || beside(b, b, tess::LOOSE);
+    (short || beside(a, b, CURVE_FLATNESS)).then(|| NurbsCurve {
+        degree: 1,
+        control_points: vec![a, b],
+        weights: vec![1.0; 2],
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+    })
 }
 
 fn tessellate_nurbs(cp: &[[f64; 3]], w: &[f64], u: &[f64], p: usize, sag: f64) -> Vec<[f64; 3]> {
@@ -2673,6 +2704,70 @@ END-ISO-10303-21;
         assert!(quarter(0.15, 0.).is_ok());
         assert_eq!(quarter(0.3, 0.).err(), Some("gap in the boundary"));
         assert!(quarter(0., 0.3).is_ok());
+    }
+
+    /// A curve that is next to nothing gives way to a straight line, one that goes
+    /// elsewhere does not.
+    #[test]
+    fn short_curves() {
+        let points = [
+            [0., 0., 0.],
+            [3., 0., 0.],
+            [3., 4., 0.],
+            [0., 4., 0.],
+            [0., 1., 0.],
+        ];
+        let ring = |curve: &[P3]| {
+            let edges = [
+                (0, 1, &[][..]),
+                (1, 2, &[]),
+                (2, 3, &[]),
+                (3, 4, &[]),
+                (4, 0, curve),
+            ];
+            plate(&points, &edges)
+        };
+        let line = |text: &str| {
+            let m = only(text)?;
+            let area: f64 = m.tri.iter().map(|t| 0.5 * norm(turn(&m, *t))).sum();
+            assert!((area - 12.0).abs() < 1e-9, "{area}");
+            Ok(())
+        };
+        let none = Err("edge without a curve");
+        // All of it at one of the vertices.
+        assert_eq!(line(&ring(&[[0., -0.001, 0.], [0., -0.04, 0.]])), Ok(()));
+        assert_eq!(line(&ring(&[[0., 1.04, 0.], [0., 1.001, 0.]])), Ok(()));
+        assert_eq!(line(&ring(&[[0., -0.001, 0.], [0., -0.06, 0.]])), none);
+        // From one to the other, but walked the other way.
+        let bent = |by: f64| ring(&[[0., 0., 0.], [by, 0.5, 0.], [0., 1., 0.]]);
+        assert_eq!(line(&bent(0.005)), Ok(()));
+        assert_eq!(line(&bent(0.02)), none);
+        // A weight below zero takes the curve away from its control points.
+        let heavy = |w: &str| {
+            let text = bent(0.005);
+            let from = text.find("#1240=").expect("the curve");
+            let to = from + text[from..].find('\n').expect("its end");
+            let curve = format!(
+                "#1240=(BOUNDED_CURVE()B_SPLINE_CURVE(1,(#1243,#1244,#1245),.UNSPECIFIED.,.F.,\
+                 .F.)B_SPLINE_CURVE_WITH_KNOTS((2,1,2),(0.,1.,2.),.UNSPECIFIED.)CURVE()\
+                 GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((1.,{w},1.))\
+                 REPRESENTATION_ITEM(''));"
+            );
+            text.replace(&text[from..to], &curve)
+        };
+        assert_eq!(line(&heavy("2.")), Ok(()));
+        assert_eq!(line(&heavy("-0.9")), none);
+
+        // Such a line leaves the fineness of the curves as it is.
+        let points = [[0., 0., 0.], [3., 0., 0.], [900., 0., 0.]];
+        let near = [[3.1, 0., 0.], [3., 0., 0.]];
+        let measure = |edges: &[(usize, usize, &[P3])]| {
+            let (model, _) = step_io::read(plate(&points, edges).as_bytes()).expect("it reads");
+            let (curves, size) = edge_curves(&model.scene(), &mut ROOM.clone(), || ());
+            (curves.len(), size)
+        };
+        let (count, size) = measure(&[(0, 1, &[])]);
+        assert_eq!(measure(&[(0, 1, &[]), (1, 2, &near)]), (count + 1, size));
     }
 
     /// An assembly: the part `#200` holds `#210` twice, the second time turned about
