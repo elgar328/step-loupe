@@ -2223,7 +2223,16 @@ fn nets_bent_without_limit() {
     lp.extend((0..n).map(|i| at(1.0, step(i))));
     lp.extend((0..n).map(|i| at(step(n - i), 1.0)));
     lp.extend((0..n).map(|i| at(0.0, step(n - i))));
-    few(fold, lp);
+    let n = 1000;
+    let mid = |i: i32| (f64::from(i) + 0.5) / f64::from(n);
+    let cell = |t: f64, z: f64| {
+        let e = 0.5 / f64::from(n);
+        let along = sub(at(t + e, z), at(t - e, z));
+        norm(cross(along, sub(at(t, z + e), at(t, z - e))))
+    };
+    let want: f64 = (0..n * n).map(|k| cell(mid(k / n), mid(k % n))).sum();
+    let got = few(fold, lp);
+    assert!((got / want - 1.0).abs() < 0.012, "{got}, not {want}");
 }
 
 /// The points of a straight side are each found on their own, a little off its line.
@@ -2243,7 +2252,100 @@ fn shaken_sides() {
         lp.extend((0..n).map(|i| at(shake(i + 150), step(n - i))));
         let m = fill(&net(ring.clone(), 0.0), std::slice::from_ref(&lp), 0.0).unwrap();
         check_rim(&format!("{seed}"), &m, &[lp]);
+        let want = part(5.0, 2.0, wide, [0.3, 1.3]);
+        assert!((area(&m) / want - 1.0).abs() < 0.05, "{seed}: {}", area(&m));
     }
+}
+
+/// A quarter of a ring whose seam runs around the axis, drawn by other points on the way
+/// back: the two lines leave a gap, or cross. The face is the quarter, not the rest.
+#[test]
+fn seams_drawn_by_two_edges() {
+    let q = PI / 2.0;
+    let want = part(5.0, 2.0, q, [0.0, TAU]);
+    let n = 24;
+    let f = |i: i32| f64::from(i) / f64::from(n);
+    let (mut filled, mut refused) = (0, 0);
+    for seed in 0..300 {
+        let size = [0.0, 1e-8, 1e-7][seed as usize % 3];
+        let shake = |i: i32| size * f64::from((i * 7919 + seed * 104_729) % 13 - 6) / 6.0;
+        let (from, low) = (0.0226 * f64::from(seed), 0.034 * f64::from(seed));
+        let at = |a: f64, t: f64| on(5.0, 2.0, from + q * a, low + t);
+        let mut lp = vec![at(0.0, 0.0)];
+        lp.extend((1..n).map(|i| at(f(i), shake(i))));
+        lp.extend((0..n).map(|i| at(1.0, TAU * f(i))));
+        lp.push(at(1.0, 0.0));
+        lp.extend((1..n).map(|i| at(f(n - i) - 0.3 * f(1), shake(i + 60))));
+        lp.push(at(0.0, 0.0));
+        lp.extend((1..n).map(|i| at(0.0, TAU * f(n - i))));
+        for carrier in [ring_of(), net(round_net(5.0, 2.0), 0.0)] {
+            match fill(&carrier, std::slice::from_ref(&lp), 0.0) {
+                Ok(m) => {
+                    let got = area(&m) / want;
+                    assert!((got - 1.0).abs() < 0.012, "{seed}: {got} of it");
+                    filled += 1;
+                }
+                Err(why) => {
+                    assert_eq!(why, Unfilled::Crossing, "{seed}");
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        filled > 300 && refused > 0,
+        "{filled} filled, {refused} refused"
+    );
+}
+
+/// A hole that is next to nothing by the face's height, but not by its width.
+#[test]
+fn tall_faces_keep_their_holes() {
+    let tall = 1e6;
+    let line = |x: f64| [-tall, 2.0 * tall].map(|y| [x, y, 0.0]).to_vec();
+    let sheet = NurbsSurface {
+        degree_u: 1,
+        degree_v: 1,
+        control_points: [-1.0, 1.0].map(line).to_vec(),
+        weights: vec![vec![1.0; 2]; 2],
+        knots_u: vec![0.0, 0.0, 1.0, 1.0],
+        knots_v: vec![0.0, 0.0, 1.0, 1.0],
+    };
+    let side = |x: [f64; 2], y: [f64; 2]| {
+        let [low, high] = y.map(|y| y * tall);
+        flat(&[(x[0], low), (x[1], low), (x[1], high), (x[0], high)])
+    };
+    let hole = back(side([0.04, 0.09], [0.1, 0.9]));
+    let loops = [side([0.0, 0.15], [0.0, 1.0]), hole];
+    let m = fill(&net(sheet, 0.0), &loops, 0.0).unwrap();
+    assert!(
+        (area(&m) / (0.11 * tall) - 1.0).abs() < 1e-6,
+        "{}",
+        area(&m)
+    );
+}
+
+/// Far from the origin, an offset of a sheet whose tangents vanish along two sides.
+#[test]
+fn offsets_of_far_nets() {
+    let far = 1e5;
+    let at = [0.0, 0.0, 0.0, 1.0];
+    let sheet = NurbsSurface {
+        degree_u: 3,
+        degree_v: 3,
+        control_points: at
+            .map(|x| at.map(|y| [far + x, far + y, far]).to_vec())
+            .to_vec(),
+        weights: vec![vec![1.0; 4]; 4],
+        knots_u: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        knots_v: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let lp = square(far, far, 1.0);
+    let lp: Vec<P3> = lp.iter().map(|p| [p[0], p[1], far + 1.0]).collect();
+    // The corner where both vanish.
+    let laid = net::lay_out(&sheet, 1.0, &[lp], 1.5, MOST).unwrap();
+    let off = norm(sub(laid.patch.point(0.0, 0.0), [far, far, far + 1.0]));
+    assert!(off < 1e-3, "{off}");
 }
 
 #[test]

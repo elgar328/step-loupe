@@ -20,6 +20,7 @@
 mod net;
 
 use net::{Beyond, Cuts, Laid, Patch};
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use step_io::scene::NurbsSurface;
 
@@ -119,6 +120,9 @@ const SNAP: f64 = 1e-9;
 /// Parameters found for points beside a B-spline surface are off by up to this, by the
 /// face's size.
 const SHAKE: f64 = 1e-7;
+/// But no more than this by the face's width: a tall narrow face may have a hole that is
+/// next to nothing by its height.
+const SLIVER: f64 = 1e-3;
 /// How far the boundary may lie off the surface, by the face's size.
 const OFF: f64 = 1e-2;
 /// How near the apex a point is the apex, by the face's size.
@@ -1113,12 +1117,28 @@ fn bands_between(
     let snap = turn_snap(surface, size);
     let mut cells = 0;
     let mut lines = Vec::with_capacity(count + 1);
+    // Rows whose passes go against what `known` says, and with it.
+    let mut ways = [0; 2];
     for (i, list) in passes.iter_mut().enumerate() {
         let h = rows[i];
         without_seams(list, 2.0 * snap);
-        let pieces = row_pieces(surface, h, list, known(h), ticks, MOST - cells)?;
+        let inside = starts_inside(list, known(h));
+        // Whether the boundary's own direction says so too.
+        let agree = list.iter().enumerate();
+        let agree = agree.filter(|(i, p)| p.up == (inside == (i % 2 == 0)));
+        match (2 * agree.count()).cmp(&list.len()) {
+            Ordering::Less => ways[0] += 1,
+            Ordering::Equal => {}
+            Ordering::Greater => ways[1] += 1,
+        }
+        let pieces = row_pieces(surface, h, list, inside, ticks, MOST - cells)?;
         cells += pieces.len();
         lines.push(pieces);
+    }
+    // The place `known` looked at may lie between the two sides of a seam, drawn by
+    // points of their own: then it tells the wrong side of all the rest.
+    if vote && ways[0] > ways[1] {
+        return Err(Unfilled::Crossing);
     }
     // Seams found outside and inside the face.
     let mut votes = [0; 2];
@@ -1187,7 +1207,11 @@ fn net_bands(laid: Laid, size: f64, sag: f64) -> Result<(Surface, Vec<Band>), Un
         }
     }
     let turn = patch.closed[0].then_some(TURN);
-    level(&mut raw, SHAKE * size / patch.unit, turn);
+    level(&mut raw, SHAKE * size / patch.unit, turn, |s| &mut s.a);
+    if rise.is_some() {
+        // Which side of a seam the face lies on is told by its two ways alone.
+        level(&mut raw, SHAKE * size, rise, |s| &mut s.h);
+    }
     let ends = |of: fn(&Raw) -> [f64; 2]| {
         let all = raw.iter().flat_map(of);
         all.fold([f64::INFINITY, f64::NEG_INFINITY], |e, v| {
@@ -1301,19 +1325,23 @@ fn net_bands(laid: Laid, size: f64, sag: f64) -> Result<(Surface, Vec<Band>), Un
     Ok((surface, bands))
 }
 
-/// Make places along `a` equal that differ by `off` at most: a side of a face that runs
-/// straight up stays one, though each of its points was found on its own. Around a
-/// closed direction, a `turn` long, none of them is moved onto its start or away from it.
-fn level(raw: &mut [Raw], off: f64, turn: Option<f64>) {
+/// Make coordinates equal that differ by `off` at most: a straight side of a face stays
+/// one, though each of its points was found on its own. Around a closed direction, a
+/// `turn` long, none of them is moved onto its start or away from it.
+fn level(raw: &mut [Raw], off: f64, turn: Option<f64>, of: fn(&mut Raw) -> &mut [f64; 2]) {
     let place = |v: f64| turn.map_or(v, |turn| v.rem_euclid(turn));
-    let mut all: Vec<f64> = raw.iter().flat_map(|s| s.a).map(place).collect();
+    let mut all: Vec<f64> = raw.iter_mut().flat_map(|s| *of(s)).map(place).collect();
     all.sort_by(f64::total_cmp);
+    let (Some(&lo), Some(&hi)) = (all.first(), all.last()) else {
+        return;
+    };
+    let off = off.min(SLIVER * (hi - lo));
     let off = turn.map_or(off, |turn| {
         let near = all.iter().map(|v| v.min(turn - v));
         off.min(0.5 * near.filter(|d| *d > 0.0).fold(turn, f64::min))
     });
     all.dedup_by(|b, a| *b - *a <= off);
-    for v in raw.iter_mut().flat_map(|s| &mut s.a) {
+    for v in raw.iter_mut().flat_map(of) {
         let at = place(*v);
         *v += all[all.partition_point(|a| *a <= at).max(1) - 1] - at;
     }
@@ -1354,14 +1382,23 @@ fn without_seams(list: &mut Vec<Pass>, snap: f64) {
     *list = out;
 }
 
-/// The parts of a row inside the face, cut at the `ticks`. `known` is a
-/// place on it and whether that is inside, if some piece of the boundary tells.
-/// More than `most` of them are refused before they are made.
+/// Whether a row begins inside the face. `known` is a place on it and whether that is
+/// inside, if some piece of the boundary tells. Without one all pieces are upright: the
+/// face lies left of the boundary, before it going up and after it going down.
+fn starts_inside(passes: &[Pass], known: (Option<f64>, bool)) -> bool {
+    match known {
+        (Some(a), inside) => inside != (passes.iter().filter(|p| p.a <= a).count() % 2 == 1),
+        (None, inside) => passes.first().map_or(inside, |p| p.up),
+    }
+}
+
+/// The parts of a row inside the face, cut at the `ticks`: every pass is a change of
+/// side. More than `most` of them are refused before they are made.
 fn row_pieces(
     surface: &Surface,
     h: f64,
     passes: &[Pass],
-    known: (Option<f64>, bool),
+    mut inside: bool,
     ticks: &Ticks,
     most: usize,
 ) -> Result<Vec<Raw>, Unfilled> {
@@ -1385,12 +1422,6 @@ fn row_pieces(
     if passes.len() % 2 == 1 {
         return Err(Unfilled::Parity);
     }
-    // Each pass is a change of side. Without a known place all are upright: the face
-    // lies left of the boundary, before it going up and after it going down.
-    let mut inside = match known {
-        (Some(a), inside) => inside != (passes.iter().filter(|p| p.a <= a).count() % 2 == 1),
-        (None, inside) => passes.first().map_or(inside, |p| p.up),
-    };
     let mut from = end(0.0);
     for p in passes {
         let to = (p.a, h, p.p);

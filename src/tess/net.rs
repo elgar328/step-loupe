@@ -222,9 +222,17 @@ impl Net {
         let mut beside;
         let mut near = at;
         // Where the basis closes in a point it has no normal: beside it, it has. No
-        // further off than needed, or the point would be another from each side.
+        // further off than needed, or the point would be another from each side; but far
+        // from the origin tangents this short are nothing but rounding.
+        let noise = [0, 1].map(|k| {
+            let [lo, hi] = self.range(k);
+            let spans = (self.count[k] - self.degree[k]) as f64;
+            f64::EPSILON * norm(at.p) * self.degree[k] as f64 * spans / (hi - lo)
+        });
         for by in [1e-6, 1e-5, 1e-4, 1e-3] {
-            if norm(n) > 1e-6 * norm(near.d[0]).max(norm(near.d[1])).powi(2) {
+            let long = near.d.map(norm);
+            let clear = norm(n) > 1e-6 * long[0].max(long[1]).powi(2);
+            if clear && (0..2).all(|k| long[k] > 1e3 * noise[k]) {
                 break;
             }
             let mid = |k: usize| 0.5 * (self.range(k)[0] + self.range(k)[1]);
