@@ -26,7 +26,7 @@
     --menu: #1d2129f7;      /* the settings menu */
     --menu-line: #2c323d;   /* separators in the menu */
     --menu-hover: #2a303b;
-    --well: #121419;        /* track of a two-way switch */
+    --well: #121419;        /* track of a switch or slider */
     --chip: #3a4252;        /* the chosen side of a switch */
     --icon: #8b93a1;        /* tree icons */
     --icon-part: #c3cad4;
@@ -165,6 +165,24 @@
     border-radius: 6px; padding: 4px 9px; cursor: pointer;
   }
   .seg button[aria-pressed="true"] { color: #fff; background: var(--chip); box-shadow: 0 1px 2px #0006; }
+  /* A slider with a dot at each of its five stops. The thumb's middle goes from half a
+     thumb inside one end to half a thumb inside the other, and the dots with it. */
+  .stops {
+    --thumb: 16px; --gap: 30px;
+    --track: radial-gradient(circle, var(--muted) 1.5px, transparent 2px) calc((var(--thumb) - var(--gap)) / 2) 0 / var(--gap) 100% repeat-x, var(--well);
+    flex: none; appearance: none; -webkit-appearance: none; margin: 0; cursor: pointer;
+    width: calc(var(--thumb) + 4 * var(--gap)); height: 26px; background: none; border-radius: 8px;
+  }
+  .stops::-webkit-slider-runnable-track { height: 8px; border-radius: 4px; background: var(--track); }
+  .stops::-moz-range-track { height: 8px; border-radius: 4px; background: var(--track); }
+  .stops::-webkit-slider-thumb {
+    -webkit-appearance: none; width: var(--thumb); height: var(--thumb); margin-top: calc((8px - var(--thumb)) / 2);
+    background: var(--text); border: 0; border-radius: 50%; box-shadow: 0 1px 3px #0008;
+  }
+  .stops::-moz-range-thumb {
+    width: var(--thumb); height: var(--thumb);
+    background: var(--text); border: 0; border-radius: 50%; box-shadow: 0 1px 3px #0008;
+  }
   .vm-act {
     display: flex; align-items: center; gap: 10px; min-height: 34px; padding: 0 8px;
     font-size: 12.5px; color: var(--text); text-align: left;
@@ -299,6 +317,7 @@
     .vm-row, .vm-act { min-height: 44px; }
     .vm-act { font-size: 14px; }
     .seg button { font-size: 13px; padding: 7px 11px; }
+    .stops { --thumb: 24px; --gap: 38px; height: 44px; }
     .chev { position: relative; }
     .chev::after { content: ''; position: absolute; inset: -5px; }
   }
@@ -358,8 +377,8 @@
         <div class="vm-row">Projection
           <div class="seg" id="seg-proj"><button type="button" data-v="persp" aria-pressed="true">Perspective</button><button type="button" data-v="ortho" aria-pressed="false">Orthographic</button></div>
         </div>
-        <div class="vm-row">Faces
-          <div class="seg" id="seg-faces"><button type="button" data-v="shaded" aria-pressed="true">Shaded</button><button type="button" data-v="clear" aria-pressed="false">See-through</button><button type="button" data-v="off" aria-pressed="false">Off</button></div>
+        <div class="vm-row"><label for="opacity">Opacity</label>
+          <input type="range" class="stops" id="opacity" min="0" max="4" step="1" value="4">
         </div>
         <hr>
         <button type="button" class="vm-act" id="vm-fit" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-scan"/></svg>Fit to view</button>
@@ -654,7 +673,17 @@ let ranges = new Map();
 // { body, at }. Every place lists the same nodes, so a node there means nothing without it.
 let places = new Map();
 let faceCount = [0, 0]; // the file's faces, and how many of them are filled
-let faceMode = ['clear', 'off'].find((m) => m === stored(FACES_KEY)) || 'shaded';
+// The stops of the opacity slider: how opaque the faces are, and the selected ones over
+// them. They lie closer at the low end, as faces behind one another add up: two at 0.5
+// hide 75%. Past that, faces showing through in the order of the file, not of their
+// depth, would look wrong.
+const OPACITY = [[0, 0], [0.12, 0.35], [0.28, 0.5], [0.5, 0.7], [1, 1]];
+let opacityStop = storedStop();
+function storedStop() {
+  const v = stored(FACES_KEY);
+  const at = OPACITY.findIndex(([o]) => o === ({ off: 0, clear: 0.28 }[v] ?? parseFloat(v))); // words: from before the slider
+  return at < 0 ? OPACITY.length - 1 : at;
+}
 // The highlight: copies of the selected edges/vertices/faces drawn over the base,
 // and the meshes switched to the highlight material.
 let hiNode = null, hiPlace = null, hiObjs = [], hiMeshes = [];
@@ -671,13 +700,14 @@ function clearScene() {
   fitCamera(NO_FIT);
 }
 
-// Put the faces and what belongs to them on screen as `faceMode` says. With faces
-// off, the view is lines alone and nothing is hidden, so the highlight is one
+// Put the faces and what belongs to them on screen as `opacityStop` says. With faces
+// at 0, the view is lines alone and nothing is hidden, so the highlight is one
 // bright line.
 function showFaces() {
-  const on = faceMode !== 'off', clear = faceMode === 'clear';
-  M.face.opacity = clear ? 0.28 : 1;
-  M.hiFace.opacity = clear ? 0.5 : 1;
+  const [opacity, hiOpacity] = OPACITY[opacityStop];
+  const on = opacity > 0, clear = on && opacity < 1;
+  M.face.opacity = clear ? opacity : 1;
+  M.hiFace.opacity = clear ? hiOpacity : 1;
   for (const m of [M.face, M.hiFace]) m.depthWrite = !clear;
   // three.js draws see-through things after all solid ones, whatever their order.
   // Over see-through faces, the highlight has to count as one of them.
@@ -690,7 +720,7 @@ function showFaces() {
   const [all, filled] = faceCount, note = document.getElementById('unfilled');
   note.hidden = !on || filled === all;
   note.textContent = `${num(all - filled)} of ${num(all)} ${all === 1 ? 'face' : 'faces'} not filled`;
-  // With faces off, a face without edges has nothing to light up.
+  // With faces at 0, a face without edges has nothing to light up.
   dimRest(hiMeshes.length > 0 || hiObjs.some((o) => o.visible));
 }
 
@@ -968,11 +998,16 @@ function setProjection(kind) {
   updateProjection();
   newControls();
 }
-function setFaces(mode) {
-  faceMode = mode;
-  store(FACES_KEY, mode);
-  pressSeg('seg-faces', mode);
+function setOpacity(stop) {
+  opacityStop = stop;
+  store(FACES_KEY, OPACITY[stop][0]);
+  putOpacity();
   showFaces();
+}
+function putOpacity() {
+  const el = document.getElementById('opacity');
+  el.value = opacityStop;
+  el.setAttribute('aria-valuetext', `${Math.round(OPACITY[opacityStop][0] * 100)}%`);
 }
 function viewSize() {
   return lastFit.isEmpty() ? 1 : lastFit.getSize(new THREE.Vector3()).length() || 1;
@@ -988,10 +1023,10 @@ document.getElementById('vm-btn').addEventListener('click', () =>
   openMenu(document.getElementById('vm-panel').hidden));
 for (const b of document.getElementById('seg-up').children) b.addEventListener('click', () => setUp(b.dataset.v));
 for (const b of document.getElementById('seg-proj').children) b.addEventListener('click', () => setProjection(b.dataset.v));
-for (const b of document.getElementById('seg-faces').children) b.addEventListener('click', () => setFaces(b.dataset.v));
+document.getElementById('opacity').addEventListener('input', (e) => setOpacity(Number(e.target.value)));
 document.getElementById('vm-fit').addEventListener('click', () => { openMenu(false); fitCamera(lastFit); });
 pressSeg('seg-proj', camera === ortho ? 'ortho' : 'persp');
-pressSeg('seg-faces', faceMode);
+putOpacity();
 // Ways out: the button again, a press anywhere else, or Escape.
 document.addEventListener('pointerdown', (e) => {
   if (!document.getElementById('vm').contains(e.target)) openMenu(false);
