@@ -1362,23 +1362,86 @@ fn round_step_on_the_reference_line() {
     }
 }
 
-/// A strip lower than the rows are apart: its seam lies between two of them.
+/// A strip lower than the rows are apart: its seam lies between two of them, and
+/// may stand at any angle.
 #[test]
 fn low_strips_with_a_seam() {
-    for k in 0..40 {
-        let (low, high) = (0.157 * f64::from(k), 0.157 * f64::from(k) + 0.03);
-        let rim = |t: f64| path(5.0, 2.0, &[(0.0, t), (TAU, t)]);
-        let mut l = rim(low);
-        l.extend([on(5.0, 2.0, 0.0, low), on(5.0, 2.0, 0.0, high)]);
-        l.extend(back(rim(high)));
-        let want = part(5.0, 2.0, TAU, [low, high]);
+    for (major, k) in [0.0, 5.0]
+        .into_iter()
+        .flat_map(|m| (0..150).map(move |k| (m, k)))
+    {
+        let from = 0.0417 * f64::from(k);
+        let low = if major == 0.0 { 0.2 } else { from };
+        let rim = |t: f64| path(major, 2.0, &[(from, t), (from + TAU, t)]);
+        // The seam's ends are the very points where the rims begin and end.
+        let closed = |t: f64| {
+            let mut l = rim(t);
+            l.pop();
+            l.push(l[0]);
+            l
+        };
+        let mut l = closed(low);
+        l.extend(back(closed(low + 0.03)));
+        let want = part(major, 2.0, TAU, [low, low + 0.03]);
         for l in [l.clone(), back(l)] {
-            let m = fill(&ring_of(), &[l], 0.0).unwrap_or_else(|why| panic!("{low}: {why:?}"));
+            let m = fill(&round_of(major, 2.0), &[l], 0.0)
+                .unwrap_or_else(|why| panic!("{major} {from}: {why:?}"));
             assert!(
                 (area(&m) / want - 1.0).abs() < 0.02,
-                "{low}: {} {want}",
+                "{major} {from}: {} {want}",
                 area(&m)
             );
         }
+    }
+}
+
+/// A patch of a huge ring spans next to no angle, and a bridge to its hole tells
+/// the inside no less.
+#[test]
+fn bridges_on_vast_rings() {
+    for k in [6, 9, 11] {
+        let r = 10f64.powi(k);
+        let carrier = Carrier::Round {
+            o: [-r - 1.0, 0.0, 0.0],
+            z: Z,
+            x: X,
+            major: r,
+            minor: 1.0,
+            inner: false,
+        };
+        // Up a bridge from the lower side, around the hole and back.
+        let corners = [
+            (0.3, 0.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (0.0, 0.0),
+            (0.3, 0.0),
+            (0.3, 0.3),
+            (0.3, 0.6),
+            (0.6, 0.6),
+            (0.6, 0.3),
+            (0.3, 0.3),
+            (0.3, 0.0),
+        ];
+        let mut l: Vec<P3> = Vec::new();
+        for w in corners.windows(2) {
+            // Both ways along the bridge pass the very same points.
+            let turned = w[0].1 > w[1].1 && w[1] == corners[0];
+            let (a, b) = if turned { (w[1], w[0]) } else { (w[0], w[1]) };
+            let mut side: Vec<P3> = (0..=10)
+                .map(|i| {
+                    let f = f64::from(i) / 10.0;
+                    let (y, t) = (a.0 + f * (b.0 - a.0), a.1 + f * (b.1 - a.1));
+                    [t.cos() - 1.0, y, t.sin()]
+                })
+                .collect();
+            if turned {
+                side.reverse();
+            }
+            l.extend(&side[..10]);
+        }
+        let m = fill(&carrier, &[l], 1e-4).unwrap_or_else(|why| panic!("{r}: {why:?}"));
+        assert!((area(&m) - 0.91).abs() < 1e-2, "{r}: {}", area(&m));
     }
 }

@@ -1386,7 +1386,9 @@ fn face_loops(
                 .clone();
             if edges.len() > 1 {
                 if let Some(at) = closed_at(edge) {
-                    line = start_at(line, at);
+                    let off;
+                    (line, off) = start_at(line, at);
+                    gap = gap.max(off);
                 }
             }
             if *way == Orientation::Reversed {
@@ -1431,16 +1433,19 @@ fn closed_at(edge: &Edge<'_>) -> Option<P3> {
     (dist3(s, e) <= 1e-9 * (1.0 + far)).then_some(s)
 }
 
-/// A closed polyline, walked from the point `at` on it instead.
-fn start_at(line: Vec<P3>, at: P3) -> Vec<P3> {
+/// A closed polyline, walked from the point `at` on it instead, and how far it is
+/// from being closed or from having `at` on it.
+fn start_at(line: Vec<P3>, at: P3) -> (Vec<P3>, f64) {
     let from = |i: usize| point_segment_dist(at, line[i], line[i + 1]);
     let n = line.len() - 1; // the last point repeats the first
     let near = (0..n).min_by(|&i, &j| from(i).total_cmp(&from(j)));
+    let near = near.unwrap_or(0);
+    let off = from(near).max(dist3(line[0], line[n]));
     let mut out = vec![at];
-    let rest = (0..n).map(|k| line[(near.unwrap_or(0) + 1 + k) % n]);
+    let rest = (0..n).map(|k| line[(near + 1 + k) % n]);
     out.extend(rest.filter(|p| *p != at));
     out.push(at);
-    out
+    (out, off)
 }
 
 // ---------- NURBS evaluation (rational B-spline) ----------
@@ -1922,8 +1927,26 @@ END-ISO-10303-21;
         let (a, b, c) = ([0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 3.0, 0.0]);
         let line = vec![a, b, c, a];
         let between = [2.0, 0.0, 0.0];
-        assert_eq!(start_at(line.clone(), between), [between, b, c, a, between]);
-        assert_eq!(start_at(line.clone(), c), [c, a, b, c]);
-        assert_eq!(start_at(line, a), [a, b, c, a]);
+        let on = |l: &[P3]| (l.to_vec(), 0.0);
+        let all = on(&[between, b, c, a, between]);
+        assert_eq!(start_at(line.clone(), between), all);
+        assert_eq!(start_at(line.clone(), c), on(&[c, a, b, c]));
+        assert_eq!(start_at(line.clone(), a), on(&[a, b, c, a]));
+        // A point off the line, and a line that does not close.
+        assert_eq!(start_at(line, [2.0, -1.0, 0.0]).1, 1.0);
+        assert_eq!(start_at(vec![a, b, c], a).1, 5.0);
+    }
+
+    /// A vertex off its closed edge leaves a gap, though both edges end there.
+    #[test]
+    fn vertex_off_its_circle() {
+        let at = "#9=CARTESIAN_POINT('',(0.,1.,0.));";
+        assert!(CONE.contains(at));
+        // Up the cone's side, so that it still lies on the surface.
+        let text = CONE.replace(at, "#9=CARTESIAN_POINT('',(0.,1.2,0.3464101615137755));");
+        let (model, _) = step_io::read(text.as_bytes()).expect("it reads");
+        let faces = faces(&model);
+        assert_eq!(faces.len(), 1);
+        assert_eq!(faces[0].1.as_ref().err(), Some(&"gap in the boundary"));
     }
 }

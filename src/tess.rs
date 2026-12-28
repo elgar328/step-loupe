@@ -914,7 +914,7 @@ fn round_bands(
     let mut votes = [0; 2];
     for (band, line) in bands.iter().zip(&lines) {
         for s in band.iter().filter(|s| s.twice) {
-            votes[usize::from(seam_inside(s, band, line))] += 1;
+            votes[usize::from(seam_inside(s, band, line, 4.0 * snap))] += 1;
         }
     }
     if votes[0] > votes[1] {
@@ -938,8 +938,11 @@ fn round_bands(
 
 /// Whether a seam's piece lies in the face: `line` is the face's part of the row
 /// below its band, and every piece of the boundary between the two changes sides.
-fn seam_inside(seam: &Raw, band: &[Raw], line: &[Raw]) -> bool {
-    let (a, h) = (0.5 * (seam.a[0] + seam.a[1]), 0.5 * (seam.h[0] + seam.h[1]));
+/// It is looked at `beside` the seam: at an upright one two pieces of a rim meet,
+/// and rounding may leave a gap between them or let them overlap.
+fn seam_inside(seam: &Raw, band: &[Raw], line: &[Raw], beside: f64) -> bool {
+    let a = 0.5 * (seam.a[0] + seam.a[1]) + beside;
+    let h = 0.5 * (seam.h[0] + seam.h[1]);
     let below = band.iter().filter(|t| {
         !t.twice
             && t.a[0] <= a
