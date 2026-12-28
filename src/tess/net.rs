@@ -2,8 +2,8 @@
 //! parameters of a point on it, and how fine it needs to be cut.
 
 use super::{
-    add, dot, lerp, mul, norm, step, sub, Raw, Unfilled, AT_APEX, INNER, INNER_SAG, LINE_STEP,
-    MOST, OFF, P3, STEP, TURN,
+    add, dot, extent, lerp, mul, norm, slack, step, sub, Raw, Unfilled, AT_APEX, INNER, INNER_SAG,
+    LINE_STEP, MOST, OFF, P3, STEP, TURN,
 };
 use std::collections::HashMap;
 use step_io::scene::NurbsSurface;
@@ -560,6 +560,8 @@ struct Finder<'a> {
     net: &'a Net,
     closed: [bool; 2],
     size: f64,
+    /// How far the boundary may lie off the surface.
+    off: f64,
     seeds: Vec<([f64; 2], P3)>,
     /// Parameters by point.
     known: HashMap<[u64; 3], [f64; 2]>,
@@ -603,7 +605,9 @@ impl Finder<'_> {
             let at = self.net.at(t);
             let off = sub(at.p, p);
             let spot = Spot { p, t, at, off };
-            if last.is_none_or(|last| !self.leaps(last, spot)) {
+            // The loop that found it may have been allowed more.
+            let near = norm(off) <= self.off;
+            if near && last.is_none_or(|last| !self.leaps(last, spot)) {
                 return Ok(spot);
             }
         }
@@ -618,7 +622,7 @@ impl Finder<'_> {
             }
         }
         match best {
-            Some(spot) if norm(spot.off) <= OFF * self.size => {
+            Some(spot) if norm(spot.off) <= self.off => {
                 self.known.insert(key, spot.t);
                 Ok(spot)
             }
@@ -676,12 +680,14 @@ pub(super) fn lay_out(
         net: &net,
         closed,
         size,
+        off: 0.0,
         seeds: Vec::new(),
         known: HashMap::new(),
         left: most,
     };
     let mut walks = Vec::with_capacity(loops.len());
     for lp in loops {
+        finder.off = slack(None, &[], extent([lp])?, OFF * size);
         walks.push(walk(&mut finder, lp, dir, tips)?);
     }
     // Lengths, measured where the face is.

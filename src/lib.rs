@@ -1581,7 +1581,7 @@ fn edge_lines(
     lines
 }
 
-/// A gap in a boundary is refused past this part of the boundary's size.
+/// A gap in a boundary is never refused below this part of the boundary's size.
 const LOOP_GAP: f64 = 1e-2;
 
 /// The most offsets that may lie one over the other.
@@ -1609,8 +1609,7 @@ impl<'a> FaceReader<'a> {
     fn fill(&self, face: &Face<'_>, lines: &EdgeLines) -> Result<FaceMesh, &'static str> {
         let surface = face.surface();
         let mut carrier = self.carrier(&surface, LAYERS)?;
-        let round = matches!(carrier, None | Some(Carrier::Round { .. }));
-        let loops = face_loops(face, lines, round)?;
+        let loops = face_loops(face, lines, carrier.as_ref())?;
         if carrier.is_none() {
             let (basis, out) = match surface.kind() {
                 SurfaceKind::Offset(_) => self.basis(&surface, &loops, LAYERS),
@@ -1821,8 +1820,9 @@ fn unit(v: P3) -> Option<P3> {
 fn face_loops(
     face: &Face<'_>,
     lines: &EdgeLines,
-    round: bool,
+    carrier: Option<&Carrier>,
 ) -> Result<Vec<Vec<P3>>, &'static str> {
+    let round = matches!(carrier, None | Some(Carrier::Round { .. }));
     let mut out = Vec::new();
     let mut many = 0;
     for bound in face.bounds() {
@@ -1835,7 +1835,8 @@ fn face_loops(
         }
         let edges: Vec<_> = bound.oriented_edges().collect();
         let mut lp: Vec<P3> = Vec::new();
-        let mut gap = 0.0f64;
+        // How wide each gap is, and between which points.
+        let mut gaps: Vec<(f64, [P3; 2])> = Vec::new();
         for (edge, way) in &edges {
             let line = lines.get(&edge.key()).ok_or("edge without a curve")?;
             // An edge listed over and over.
@@ -1848,14 +1849,14 @@ fn face_loops(
                 if let Some(at) = closed_at(edge) {
                     let off;
                     (line, off) = start_at(line, at);
-                    gap = gap.max(off);
+                    gaps.push((off, [at, at]));
                 }
             }
             if *way == Orientation::Reversed {
                 line.reverse();
             }
             if let Some(last) = lp.last() {
-                gap = gap.max(dist3(*last, line[0]));
+                gaps.push((dist3(*last, line[0]), [*last, line[0]]));
             }
             for p in line {
                 if lp.last() != Some(&p) {
@@ -1866,9 +1867,10 @@ fn face_loops(
         let (Some(&first), Some(&last)) = (lp.first(), lp.last()) else {
             return Err("empty boundary");
         };
-        gap = gap.max(dist3(first, last));
+        gaps.push((dist3(first, last), [first, last]));
         let size = lp.iter().map(|p| dist3(*p, first)).fold(0.0, f64::max);
-        if gap > LOOP_GAP * size {
+        let most = |at: &[P3]| tess::slack(carrier, at, size, LOOP_GAP * size);
+        if gaps.iter().any(|(gap, at)| *gap > most(at)) {
             return Err("gap in the boundary");
         }
         if lp.len() > 1 && first == last {
@@ -2580,6 +2582,97 @@ END-ISO-10303-21;
         let faces = faces(&model);
         assert_eq!(faces.len(), 1);
         assert_eq!(faces[0].1.as_ref().err(), Some(&"gap in the boundary"));
+    }
+
+    /// `CONE` with one plane face in its place: a loop of straight edges through the
+    /// points, by the polyline that is the curve of each edge if it is another.
+    fn plate(points: &[P3], edges: &[(usize, usize, &[P3])]) -> String {
+        let real = |p: &P3| format!("({:?},{:?},{:?})", p[0], p[1], p[2]);
+        let mut more = String::new();
+        for (i, p) in points.iter().enumerate() {
+            more += &format!("#{}=CARTESIAN_POINT('',{});\n", 1000 + i, real(p));
+            more += &format!("#{}=VERTEX_POINT('',#{});\n", 1100 + i, 1000 + i);
+        }
+        let mut list = Vec::new();
+        for (i, (from, to, curve)) in edges.iter().enumerate() {
+            let own = [points[*from], points[*to]];
+            let curve = if curve.is_empty() { &own } else { *curve };
+            let n = 1200 + 10 * i;
+            let mut poles = Vec::new();
+            for (k, p) in curve.iter().enumerate() {
+                more += &format!("#{}=CARTESIAN_POINT('',{});\n", n + 3 + k, real(p));
+                poles.push(format!("#{}", n + 3 + k));
+            }
+            let mut mults = vec!["1"; poles.len()];
+            (mults[0], mults[poles.len() - 1]) = ("2", "2");
+            let knots: Vec<_> = (0..poles.len()).map(|k| format!("{k}.")).collect();
+            more += &format!(
+                "#{n}=B_SPLINE_CURVE_WITH_KNOTS('',1,({}),.UNSPECIFIED.,.F.,.F.,({}),({}),\
+                 .UNSPECIFIED.);\n\
+                 #{}=EDGE_CURVE('',#{},#{},#{n},.T.);\n#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n",
+                poles.join(","),
+                mults.join(","),
+                knots.join(","),
+                n + 1,
+                1100 + from,
+                1100 + to,
+                n + 2,
+                n + 1,
+            );
+            list.push(format!("#{}", n + 2));
+        }
+        more += &format!(
+            "#90=EDGE_LOOP('',({}));\n#91=FACE_OUTER_BOUND('',#90,.T.);\n#92=PLANE('',#5);\n",
+            list.join(",")
+        );
+        CONE.replace(
+            "ADVANCED_FACE('',(#24),#25,.T.)",
+            "ADVANCED_FACE('',(#91),#92,.T.)",
+        )
+        .replace("ENDSEC;\nEND-ISO", &format!("{more}ENDSEC;\nEND-ISO"))
+    }
+
+    fn only(text: &str) -> Result<FaceMesh, &'static str> {
+        let (model, _) = step_io::read(text.as_bytes()).expect("it reads");
+        let mut faces = faces(&model);
+        assert_eq!(faces.len(), 1);
+        faces.remove(0).1
+    }
+
+    /// The curves' ends miss their vertices, by a part of the loop's size.
+    #[test]
+    fn loose_vertices() {
+        let points = [[0., 0., 0.], [3., 0., 0.], [3., 4., 0.], [0., 4., 0.]];
+        let ring = |by: f64| {
+            let short = [[0., 0., 0.], [3. - by, 0., 0.]];
+            let edges = [(0, 1, &short[..]), (1, 2, &[]), (2, 3, &[]), (3, 0, &[])];
+            only(&plate(&points, &edges))
+        };
+        assert!(ring(5.0 * 0.04).is_ok());
+        assert_eq!(ring(5.0 * 0.06).err(), Some("gap in the boundary"));
+
+        // A quarter of a rod: here the rod's radius of 1 is what counts, not its length.
+        let points = [[1., 0., 0.], [0., 1., 0.], [0., 1., 10.], [1., 0., 10.]];
+        let quarter = |turn: f64| {
+            let short = [points[0], [turn.sin(), turn.cos(), 0.]];
+            let edges = [(0, 1, &short[..]), (1, 2, &[]), (2, 3, &[]), (3, 0, &[])];
+            only(&plate(&points, &edges).replace("PLANE('',#5)", "CYLINDRICAL_SURFACE('',#5,1.)"))
+        };
+        assert!(quarter(0.15).is_ok());
+        assert_eq!(quarter(0.25).err(), Some("gap in the boundary"));
+
+        // Of a cone: at its narrow end and at its wide one.
+        let wide = 1.0 + 8.0 * 30f64.to_radians().tan();
+        let points = [[1., 0., 0.], [0., 1., 0.], [0., wide, 8.], [wide, 0., 8.]];
+        let quarter = |low: f64, high: f64| {
+            let low = [points[0], [low, 1., 0.]];
+            let high = [points[2], [wide, high, 8.]];
+            let edges = [(0, 1, &low[..]), (1, 2, &[]), (2, 3, &high), (3, 0, &[])];
+            only(&plate(&points, &edges).replace("PLANE('',#5)", "CONICAL_SURFACE('',#5,1.,30.)"))
+        };
+        assert!(quarter(0.15, 0.).is_ok());
+        assert_eq!(quarter(0.3, 0.).err(), Some("gap in the boundary"));
+        assert!(quarter(0., 0.3).is_ok());
     }
 
     /// An assembly: the part `#200` holds `#210` twice, the second time turned about

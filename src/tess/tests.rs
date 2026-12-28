@@ -421,6 +421,140 @@ fn overshot_crossing() {
     assert!((area(&m) - 16.0).abs() < 1e-3);
 }
 
+/// A small loop may miss as much as the file is accurate to; the same miss is measured by
+/// the loop, however large its face.
+#[test]
+fn loose_small_loops() {
+    // A piece hanging out below, by a part of the plate's side.
+    let hung = |x: f64, side: f64, by: f64| {
+        let at = |a: f64, b: f64| (x + a * side, x + b * side);
+        flat(&[
+            at(0.0, 0.0),
+            at(1.01, 0.0),
+            at(1.01, -by),
+            at(1.0, -by),
+            at(1.0, 1.0),
+            at(0.0, 1.0),
+        ])
+    };
+    let m = fill(&plane(), &[hung(0.0, 0.1, 0.05)], 0.0).expect("fills");
+    assert!((area(&m) / 0.01 - 1.0).abs() < 2e-3);
+    let most = Unfilled::Crossing;
+    refuses("hung", plane(), &[hung(0.0, 0.1, 0.5)], most);
+    let hole = hung(4.0, 0.1, 0.5);
+    let loops = [square(0.0, 0.0, 9.0), hole];
+    refuses("hung hole", plane(), &loops, most);
+
+    // One corner of a square off its plane, by a part of the diagonal.
+    let bent = |by: f64| {
+        let mut l = square(4.0, 4.0, 1.0);
+        l[2][2] = by * 2.0f64.sqrt();
+        l
+    };
+    assert!(fill(&plane(), &[bent(0.04)], 0.0).is_ok());
+    refuses("bent", plane(), &[bent(0.06)], Unfilled::OffSurface);
+    // A hundredth of a large face still passes, a twentieth of it does not.
+    let plate = square(0.0, 0.0, 90.0);
+    assert!(fill(&plane(), &[plate.clone(), bent(0.5)], 0.0).is_ok());
+    let loops = [plate, bent(2.0)];
+    refuses("bent hole", plane(), &loops, Unfilled::OffSurface);
+    // The same on a B-spline.
+    let flat_net = || net(pipe(1.0), 0.0);
+    let bump = |by: f64| {
+        let mut l = patch(1.0, 1.0, [0.2, 0.7], [0.2, 0.7]);
+        l[0] = [l[0][0] * (1.0 + by), l[0][1] * (1.0 + by), l[0][2]];
+        l
+    };
+    assert!(fill(&flat_net(), &[bump(0.04)], 0.0).is_ok());
+    refuses("bump", flat_net(), &[bump(0.08)], Unfilled::OffSurface);
+    // Beside a large loop, before it or after it, that has a point of it too.
+    let small = |by: f64| {
+        let mut l = patch(1.0, 0.1, [0.4, 0.5], [0.4, 0.5]);
+        l.iter_mut().for_each(|p| p[2] += 1.0);
+        l[0] = [l[0][0] * (1.0 + by), l[0][1] * (1.0 + by), l[0][2]];
+        l
+    };
+    for by in [0.02, 0.07] {
+        let mut large = patch(1.0, 3.0, [0.2, 0.7], [0.2, 0.7]);
+        large.push(small(by)[0]);
+        for loops in [[large.clone(), small(by)], [small(by), large.clone()]] {
+            let e = fill(&flat_net(), &loops, 0.0).err();
+            assert_eq!(e == Some(Unfilled::OffSurface), by > 0.03, "{by} {e:?}");
+        }
+    }
+}
+
+/// What a loop may miss is bounded by more than its length.
+#[test]
+fn loose_thin_loops() {
+    // Two triangles, as long as a loop may be to bound next to nothing.
+    let bow = flat(&[(0.0, 0.0), (100.0, 0.15), (100.0, 0.0), (0.0, 0.15)]);
+    refuses("bow", plane(), &[bow], Unfilled::Crossing);
+    let hole = flat(&[(20.0, 50.0), (80.0, 50.2), (80.0, 50.0), (20.0, 50.2)]);
+    let loops = [square(0.0, 0.0, 100.0), hole];
+    refuses("bow hole", plane(), &loops, Unfilled::Crossing);
+    // A strip with its end twisted over, by a part of its area and by more.
+    let twisted = |by: f64| {
+        let from = 100.0 - by;
+        let ends = [(from, 0.0), (100.0, 0.15), (100.0, 0.0), (from, 0.15)];
+        flat(&[&[(0.0, 0.0)][..], &ends, &[(0.0, 0.15)]].concat())
+    };
+    assert!(fill(&plane(), &[twisted(20.0)], 0.0).is_ok());
+    refuses("twisted", plane(), &[twisted(40.0)], Unfilled::Crossing);
+    // Small holes over the rim: each is little to the plate, all of them are not.
+    let mut loops = vec![square(0.0, 0.0, 100.0)];
+    loops.extend((0..20).map(|i| square(99.85, 2.0 + 4.0 * f64::from(i), 0.4)));
+    refuses("holes", plane(), &loops, Unfilled::Crossing);
+    assert!(fill(&plane(), &loops[..2], 0.0).is_ok());
+    // A corner of a hole over the rim below or above it, too little to the plate alone.
+    let plate = square(0.0, 0.0, 10.0);
+    let below = flat(&[(5.0, -0.1), (7.0, 1.0), (5.0, 1.0)]);
+    let above = below.iter().map(|p| [p[0], 10.0 - p[1], 0.0]).collect();
+    for hole in [below, above] {
+        refuses(
+            "corner",
+            plane(),
+            &[plate.clone(), hole],
+            Unfilled::Crossing,
+        );
+    }
+
+    // A twentieth of a long rod's length is more than the rod is thick.
+    let rod = |by: f64| [patch(1.0 + by, 40.0, [0.2, 1.2], [0.2, 1.2])];
+    assert!(fill(&cylinder(1.0), &rod(0.45), 0.0).is_err());
+    let rod = |by: f64| [patch(1.0 + by, 10.0, [0.2, 1.2], [0.2, 1.2])];
+    assert!(fill(&cylinder(1.0), &rod(0.15), 0.0).is_ok());
+    refuses("rod", cylinder(1.0), &rod(0.25), Unfilled::OffSurface);
+    // On a thin ring, along its middle and well outside.
+    for off in [0.0, 3.5] {
+        let rim = arc(20.0 + off, 0.0, 0.0, 6.0);
+        refuses("ring", round_of(20.0, 1.0), &[rim], Unfilled::OffSurface);
+    }
+
+    // At the narrow end of a cone its radius there counts, not that of the wide end.
+    let narrow = |at: usize| {
+        let on = |r: f64, a: f64| [r * a.cos(), r * a.sin(), r / HALF.tan()];
+        let mut l = vec![on(1.0, 0.0), on(1.0, 1.0), on(6.0, 1.0), on(6.0, 0.0)];
+        l[at][0] += 0.45;
+        l
+    };
+    refuses("narrow", cone(), &[narrow(0)], Unfilled::OffSurface);
+    assert!(fill(&cone(), &[narrow(3)], 0.0).is_ok());
+
+    let long = [[1.0, 0.0, 0.0], [2.0, 0.0, 10.0]];
+    let by = |c: &Carrier| slack(Some(c), &long, 10.0, 0.01);
+    assert_eq!(by(&plane()), 0.5);
+    assert_eq!(by(&cylinder(1.0)), 0.2);
+    assert_eq!(by(&cone()), 0.2);
+    assert_eq!(by(&round_of(20.0, 1.0)), 0.2);
+    assert_eq!(by(&round_of(0.0, 1.0)), 0.2);
+    // Either part of a tube that crosses its axis.
+    assert_eq!(by(&round_of(0.75, 1.0)), 0.05);
+    assert_eq!(by(&round_of(-0.75, 1.0)), 0.05);
+    assert_eq!(slack(None, &long, 10.0, 0.01), 0.5);
+    assert_eq!(slack(Some(&cylinder(1.0)), &long, 10.0, 0.3), 0.3);
+}
+
 // ---------- faces that do not ----------
 
 #[test]
@@ -894,7 +1028,7 @@ fn refuses_bad_round_boundaries() {
     );
     refuses(
         "off",
-        round_of(5.0, 1.9),
+        round_of(5.0, 1.5),
         &[patch(0.0, 0.0, 1.0)],
         Unfilled::OffSurface,
     );

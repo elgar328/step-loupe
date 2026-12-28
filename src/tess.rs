@@ -125,11 +125,22 @@ const SHAKE: f64 = 1e-7;
 const SLIVER: f64 = 1e-3;
 /// How far the boundary may lie off the surface, by the face's size.
 const OFF: f64 = 1e-2;
+/// How far a loop may miss the surface or its own next edge, by its size: files are
+/// written to an accuracy that is much to a small loop.
+pub const LOOSE: f64 = 5e-2;
+/// But no more than this by the radius the surface turns with: a long loop on a thin
+/// rod would otherwise miss the rod altogether.
+const BEND: f64 = 0.2;
 /// How near the apex a point is the apex, by the face's size.
 const AT_APEX: f64 = 1e-6;
 /// The area that may lie on a loop's wrong side, by the square of the face's
 /// size: the digits a file is written with can make a boundary overshoot a corner.
 const CROSS: f64 = 1e-5;
+/// The same for each loop by its own size, as with `LOOSE`.
+const LOOP_CROSS: f64 = 1e-3;
+/// But no more than this by the area it goes round, which is next to nothing in a
+/// long thin loop.
+const CROSSED: f64 = 0.1;
 /// The widest step between two boundary points, in turns: past half a turn the
 /// way round is ambiguous.
 const STEP: f64 = 0.45;
@@ -167,7 +178,7 @@ pub fn fill(carrier: &Carrier, loops: &[Vec<P3>], sag: f64) -> Result<FaceMesh, 
     if !(size.is_finite() && size > 0.0) {
         return Err(Unfilled::Empty);
     }
-    let mut raw = boundary(&surface, loops, size)?;
+    let mut raw = boundary(&surface, carrier, loops, size)?;
     // Past the axis a torus's own normal turns round, and left with it.
     let turned = match (carrier, &surface.shape) {
         (Carrier::Round { major, .. }, Shape::Round { major: used, .. }) => major != used,
@@ -178,7 +189,7 @@ pub fn fill(carrier: &Carrier, loops: &[Vec<P3>], sag: f64) -> Result<FaceMesh, 
             // A seam lies inside its face, whatever the file's flags say.
             Err(Unfilled::Side) => {
                 surface = Surface::new(carrier, loops).ok_or(Unfilled::Surface)?;
-                let raw = boundary(&surface, loops, size)?;
+                let raw = boundary(&surface, carrier, loops, size)?;
                 round_bands(&mut surface, raw, size, sag, !turned)?
             }
             bands => bands?,
@@ -195,14 +206,14 @@ pub fn fill(carrier: &Carrier, loops: &[Vec<P3>], sag: f64) -> Result<FaceMesh, 
         }]
     };
     let round = matches!(surface.shape, Shape::Round { .. });
-    mesh_of(&surface, &bands, loops.len(), size, round)
+    mesh_of(&surface, &bands, loops, size, round)
 }
 
 /// The triangles of the bands. `left` says that every loop has the face on its left.
 fn mesh_of(
     surface: &Surface,
     bands: &[Band],
-    loops: usize,
+    loops: &[Vec<P3>],
     size: f64,
     left: bool,
 ) -> Result<FaceMesh, Unfilled> {
@@ -210,8 +221,9 @@ fn mesh_of(
     let rows = bands.iter().flat_map(|b| b.rows).flatten().map(|r| r.0 + 1);
     out.rows.resize(rows.max().unwrap_or(0), Vec::new());
     let mut sides = Sides {
-        area: vec![[0.0; 2]; loops],
+        area: vec![[0.0; 2]; loops.len()],
         crossed: 0.0,
+        by_loop: vec![0.0; loops.len()],
         level: Vec::new(),
     };
     let mut done = Vec::with_capacity(bands.len());
@@ -222,7 +234,7 @@ fn mesh_of(
         let corners = chart.corners(&mut out, &segs, &strips);
         done.push((chart, corners));
     }
-    sides.check(size, left)?;
+    sides.check(loops, size, left)?;
     // Every band's vertices first, so that a row is complete before either side of
     // it reads its vertices.
     for (chart, corners) in done {
@@ -250,14 +262,40 @@ fn fill_net(
     let laid = net::lay_out(net, out, loops, size, MOST)?;
     let left = laid.by_flags;
     let (surface, bands) = net_bands(laid, size, sag)?;
-    mesh_of(&surface, &bands, loops.len(), size, left)
+    mesh_of(&surface, &bands, loops, size, left)
+}
+
+/// How far a loop of this size may miss what it should meet `at` some points, and never
+/// less than `least`.
+pub fn slack(carrier: Option<&Carrier>, at: &[P3], size: f64, least: f64) -> f64 {
+    let radius = match carrier {
+        Some(Carrier::Cylinder { r, .. }) => r.abs(),
+        // The part of a tube within the axis it crosses is thinner than the tube.
+        Some(Carrier::Round { major, minor, .. }) if major.abs() < *minor => minor - major.abs(),
+        Some(Carrier::Round { minor, .. }) => minor.abs(),
+        Some(Carrier::Cone { o, z, .. }) => {
+            let from = |p: &P3| norm(cross(sub(*p, *o), *z));
+            at.iter().map(from).fold(f64::INFINITY, f64::min)
+        }
+        // The triangles of the others follow the surface between the boundary's points.
+        _ => f64::INFINITY,
+    };
+    (LOOSE * size).min(BEND * radius).max(least)
+}
+
+/// The area a loop goes round, seen from where that is most.
+fn goes_round(lp: &[P3]) -> f64 {
+    let around = lp
+        .windows(2)
+        .map(|w| cross(sub(w[0], lp[0]), sub(w[1], lp[0])));
+    0.5 * norm(around.fold([0.0; 3], add))
 }
 
 /// The diagonal of the box around the loops.
-fn extent(loops: &[Vec<P3>]) -> Result<f64, Unfilled> {
+fn extent<L: AsRef<[P3]>>(loops: impl AsRef<[L]>) -> Result<f64, Unfilled> {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
-    for p in loops.iter().flatten() {
+    for p in loops.as_ref().iter().flat_map(AsRef::as_ref) {
         if !finite(p) {
             return Err(Unfilled::OffSurface);
         }
@@ -428,7 +466,7 @@ impl Surface {
     }
 
     /// The chart coordinates of a boundary point.
-    fn place(&self, p: P3, size: f64) -> Result<At, Unfilled> {
+    fn place(&self, p: P3, size: f64, off: f64) -> Result<At, Unfilled> {
         let d = sub(p, self.o);
         let (px, py, pz) = (dot(d, self.x), dot(d, self.y), dot(d, self.z));
         let rho = px.hypot(py);
@@ -450,13 +488,13 @@ impl Surface {
             Shape::Round { major, minor, .. } => {
                 let u = rho - major;
                 let away = u.hypot(pz) - minor;
-                if rho <= AT_APEX * size && away.abs() <= OFF * size {
+                if rho <= AT_APEX * size && away.abs() <= off {
                     return Ok(At::Apex);
                 }
                 (away, py.atan2(px), pz.atan2(u) * minor)
             }
         };
-        if away.abs() <= OFF * size && a.is_finite() && h.is_finite() {
+        if away.abs() <= off && a.is_finite() && h.is_finite() {
             Ok(At::Chart(a, h))
         } else {
             Err(Unfilled::OffSurface)
@@ -550,7 +588,12 @@ impl Raw {
 }
 
 /// The loops' pieces, with the angle followed continuously along each loop.
-fn boundary(surface: &Surface, loops: &[Vec<P3>], size: f64) -> Result<Vec<Raw>, Unfilled> {
+fn boundary(
+    surface: &Surface,
+    carrier: &Carrier,
+    loops: &[Vec<P3>],
+    size: f64,
+) -> Result<Vec<Raw>, Unfilled> {
     // The angle nearest to `from` that points the way `a` does.
     let follow = |turn: Option<f64>, from: f64, a: f64| {
         let Some(turn) = turn else {
@@ -574,8 +617,10 @@ fn boundary(surface: &Surface, loops: &[Vec<P3>], size: f64) -> Result<Vec<Raw>,
     for (li, lp) in loops.iter().enumerate() {
         let n = lp.len();
         let mut at = Vec::with_capacity(n);
+        let long = extent([lp])?;
         for p in lp {
-            at.push(surface.place(*p, size)?);
+            let off = slack(Some(carrier), &[*p], long, OFF * size);
+            at.push(surface.place(*p, size, off)?);
         }
         let is_apex = |i: usize| matches!(at[i % n], At::Apex);
         if n == 1 && (round || is_apex(0)) {
@@ -1830,8 +1875,9 @@ const DOUBLED: f64 = 1e-2;
 struct Sides {
     /// The area on either side of each loop, right and left.
     area: Vec<[f64; 2]>,
-    /// The area between pieces that change places.
+    /// The area between pieces that change places, and for each loop that of its own.
     crossed: f64,
+    by_loop: Vec<f64>,
     /// Pieces paired at about one height: their loops, whether both are walked the
     /// same way, and how long they run.
     level: Vec<([usize; 2], bool, f64)>,
@@ -1839,9 +1885,17 @@ struct Sides {
 
 impl Sides {
     /// Whether each loop keeps to one side: the left one if `left`.
-    fn check(&self, size: f64, left: bool) -> Result<(), Unfilled> {
+    fn check(&self, loops: &[Vec<P3>], size: f64, left: bool) -> Result<(), Unfilled> {
         let lesser = |s: &[f64; 2]| if left { s[0] } else { s[0].min(s[1]) };
         let wrong = self.crossed + self.area.iter().map(lesser).sum::<f64>();
+        let mut crossing = false;
+        if wrong > CROSS * size * size {
+            for (lp, (area, crossed)) in loops.iter().zip(self.area.iter().zip(&self.by_loop)) {
+                let most = LOOP_CROSS * extent([lp])?.powi(2);
+                let most = most.min(CROSSED * goes_round(lp));
+                crossing |= lesser(area) + crossed > most;
+            }
+        }
         // Two outlines on one line with the material on the same side of both lie one
         // over the other, though next to no area lies between them.
         let turned = |l: usize| !left && self.area[l][0] > self.area[l][1];
@@ -1850,7 +1904,7 @@ impl Sides {
             .iter()
             .filter(|(l, one_way, _)| *one_way == (turned(l[0]) == turned(l[1])));
         let long: f64 = doubled.map(|d| d.2).sum();
-        if wrong > CROSS * size * size || long > DOUBLED * size {
+        if crossing || long > DOUBLED * size {
             return Err(Unfilled::Crossing);
         }
         Ok(())
@@ -1894,7 +1948,14 @@ fn sweep(chart: &Chart<'_>, segs: &[Seg], sides: &mut Sides) -> Result<Vec<Strip
                 let h = segs[w[0]].height(a);
                 let over = h - segs[w[1]].height(a);
                 if over > 0.0 {
-                    sides.crossed += 0.25 * over * width(h);
+                    let area = 0.25 * over * width(h);
+                    sides.crossed += area;
+                    let [l, m] = [segs[w[0]].lp, segs[w[1]].lp];
+                    for lp in [Some(l), (m != l).then_some(m)].into_iter().flatten() {
+                        if let Some(crossed) = sides.by_loop.get_mut(lp) {
+                            *crossed += area;
+                        }
+                    }
                 }
             }
         }
