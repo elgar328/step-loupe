@@ -9,7 +9,15 @@
 //! drawn, so the triangles are never coarser than the edge lines and meet them
 //! exactly.
 //!
+//! A sphere or torus holds no straight lines, so `h` runs along its meridians and
+//! the chart is cut along rows of constant `h`, low enough that the curve between
+//! two of them shows no more than it does on an edge line. Each band is swept as
+//! above, with the rows' parts inside the face as boundary; the bands on both sides
+//! of a row share its vertices.
+//!
 //! A face is filled only when its boundary makes sense; `Unfilled` says why not.
+
+use std::collections::HashSet;
 
 pub type P3 = [f64; 3];
 
@@ -34,6 +42,17 @@ pub enum Carrier {
         x: P3,
         r: f64,
         half: f64,
+    },
+    /// A torus of radii `major` and `minor`; a sphere when `major` is 0, and the
+    /// outer lobe when `major < minor`. Where its tube crosses the axis the boundary
+    /// tells which part the face is on, and without one `inner` does.
+    Round {
+        o: P3,
+        z: P3,
+        x: P3,
+        major: f64,
+        minor: f64,
+        inner: bool,
     },
 }
 
@@ -60,6 +79,11 @@ pub enum Unfilled {
     Crossing,
     /// The boundary does not close.
     Parity,
+    /// The seam lies on the far side of the boundary. `fill` then turns the loops
+    /// round, which settles it.
+    Side,
+    /// The face would take far more triangles than any real one.
+    Vast,
     /// Nothing is left between the boundaries.
     Empty,
 }
@@ -73,6 +97,8 @@ impl Unfilled {
             Unfilled::Apex => "boundary meets the apex improperly",
             Unfilled::Crossing => "boundary crosses itself",
             Unfilled::Parity => "boundary does not close",
+            Unfilled::Side => "boundary's direction contradicts its seam",
+            Unfilled::Vast => "surface far larger than the model",
             Unfilled::Empty => "no area",
         }
     }
@@ -94,24 +120,75 @@ const STEP: f64 = 0.45;
 
 /// Fill the part of `carrier` that `loops` bound. A loop is a closed polyline whose
 /// last point does not repeat the first, or a single point (a cone's apex). Which
-/// loop is the outer one and which way each is walked do not matter.
-pub fn fill(carrier: &Carrier, loops: &[Vec<P3>]) -> Result<FaceMesh, Unfilled> {
-    let size = extent(loops)?;
-    let surface = Surface::new(carrier, loops).ok_or(Unfilled::Surface)?;
-    let mut raw = boundary(&surface, loops, size)?;
-    if surface.turns() {
-        raw = one_turn(raw);
-    } else {
-        raw = raw.into_iter().map(Raw::rightward).collect();
+/// loop is the outer one does not matter, nor which way each is walked, save on a
+/// `Round`: there each keeps the face on its left, seen from outside the surface,
+/// and no loops at all mean the whole surface. `sag` is how far the edge lines
+/// stray from their curves at most, 0 for no such bound.
+pub fn fill(carrier: &Carrier, loops: &[Vec<P3>], sag: f64) -> Result<FaceMesh, Unfilled> {
+    let mut size = extent(loops)?;
+    if let Carrier::Round { major, minor, .. } = carrier {
+        // Nothing but points: the whole surface.
+        if loops.iter().all(|l| l.len() == 1) {
+            size = 2.0 * (major.abs() + minor);
+        }
     }
-    let mut chart = Chart::new(&surface, size, &raw);
-    let segs = chart.segments(&raw);
-    let strips = sweep(&chart, &segs, loops.len())?;
-    chart.triangulate(&segs, &strips);
-    if chart.mesh.tri.is_empty() {
+    let mut surface = Surface::new(carrier, loops).ok_or(Unfilled::Surface)?;
+    if !(size.is_finite() && size > 0.0) {
         return Err(Unfilled::Empty);
     }
-    Ok(chart.mesh)
+    let mut raw = boundary(&surface, loops, size)?;
+    // Past the axis a torus's own normal turns round, and left with it.
+    let turned = match (carrier, &surface.shape) {
+        (Carrier::Round { major, .. }, Shape::Round { major: used, .. }) => major != used,
+        _ => false,
+    };
+    let bands = if matches!(surface.shape, Shape::Round { .. }) {
+        match round_bands(&mut surface, raw, size, sag, turned) {
+            // A seam lies inside its face, whatever the file's flags say.
+            Err(Unfilled::Side) => {
+                surface = Surface::new(carrier, loops).ok_or(Unfilled::Surface)?;
+                let raw = boundary(&surface, loops, size)?;
+                round_bands(&mut surface, raw, size, sag, !turned)?
+            }
+            bands => bands?,
+        }
+    } else {
+        if surface.turns() {
+            raw = one_turn(raw);
+        } else {
+            raw = raw.into_iter().map(Raw::rightward).collect();
+        }
+        vec![Band {
+            raw,
+            rows: [None; 2],
+        }]
+    };
+    let mut out = Out::default();
+    let rows = bands.iter().flat_map(|b| b.rows).flatten().map(|r| r.0 + 1);
+    out.rows.resize(rows.max().unwrap_or(0), Vec::new());
+    let mut sides = Sides {
+        area: vec![[0.0; 2]; loops.len()],
+        crossed: 0.0,
+        level: Vec::new(),
+    };
+    let mut done = Vec::with_capacity(bands.len());
+    for band in &bands {
+        let mut chart = Chart::new(&surface, size, band);
+        let segs = chart.segments(&mut out, &band.raw);
+        let strips = sweep(&chart, &segs, &mut sides)?;
+        let corners = chart.corners(&mut out, &segs, &strips);
+        done.push((chart, corners));
+    }
+    sides.check(size, matches!(surface.shape, Shape::Round { .. }))?;
+    // Every band's vertices first, so that a row is complete before either side of
+    // it reads its vertices.
+    for (chart, corners) in done {
+        chart.triangulate(&mut out, corners);
+    }
+    if out.mesh.tri.is_empty() {
+        return Err(Unfilled::Empty);
+    }
+    Ok(out.mesh)
 }
 
 /// The diagonal of the box around the loops.
@@ -127,12 +204,7 @@ fn extent(loops: &[Vec<P3>]) -> Result<f64, Unfilled> {
             hi[k] = hi[k].max(p[k]);
         }
     }
-    let size = norm(sub(hi, lo));
-    if size.is_finite() && size > 0.0 {
-        Ok(size)
-    } else {
-        Err(Unfilled::Empty)
-    }
+    Ok(norm(sub(hi, lo)))
 }
 
 // ---------- the surface and its chart coordinates ----------
@@ -148,6 +220,13 @@ enum Shape {
         sin: f64,
         cos: f64,
         side: f64,
+    },
+    /// `h` runs around the tube, from `base`: closed when the tube clears the axis,
+    /// else between the two points where it meets it.
+    Round {
+        major: f64,
+        minor: f64,
+        base: f64,
     },
 }
 
@@ -189,6 +268,58 @@ impl Surface {
                 let side = if along < 0.0 { -1.0 } else { 1.0 };
                 (o, z, x, Shape::Cone { sin, cos, side })
             }
+            Carrier::Round {
+                o,
+                z,
+                x,
+                major,
+                minor,
+                inner,
+            } => {
+                let r = major + minor;
+                if !(r.is_finite() && r > 0.0 && minor > 0.0) {
+                    return None;
+                }
+                // A tube wider than its ring crosses the axis: the part within is the
+                // same surface with the ring's radius negative.
+                let off = |major: f64| -> f64 {
+                    loops
+                        .iter()
+                        .flatten()
+                        .map(|p| {
+                            let d = sub(*p, o);
+                            let up = dot(d, z);
+                            ((norm(sub(d, mul(z, up))) - major).hypot(up) - minor).abs()
+                        })
+                        .sum()
+                };
+                let other = if loops.iter().all(|l| l.len() == 1) {
+                    inner && major > 0.0
+                } else {
+                    off(-major) < off(major)
+                };
+                let major = if major.abs() < minor && other {
+                    -major
+                } else {
+                    major
+                };
+                // A sphere has no axis of its own: any clear of the boundary will do.
+                let (z, x) = if major == 0.0 {
+                    clear_axis(o, z, x, loops)
+                } else {
+                    (z, x)
+                };
+                (
+                    o,
+                    z,
+                    x,
+                    Shape::Round {
+                        major,
+                        minor,
+                        base: 0.0,
+                    },
+                )
+            }
         };
         let y = cross(z, x);
         (finite(&o) && finite(&x) && finite(&z)).then_some(Surface { o, x, y, z, shape })
@@ -197,6 +328,28 @@ impl Surface {
     /// Whether `a` is an angle, so that a turn leads back to the start.
     fn turns(&self) -> bool {
         !matches!(self.shape, Shape::Plane)
+    }
+
+    /// The height of a turn, where `h` leads back to its start.
+    fn rise(&self) -> Option<f64> {
+        match self.shape {
+            Shape::Round { major, minor, .. } if major > minor * (1.0 + 1e-9) => Some(TURN * minor),
+            _ => None,
+        }
+    }
+
+    /// The surface's point at chart coordinates; only a round one is asked.
+    fn point(&self, a: f64, h: f64) -> P3 {
+        let Shape::Round { major, minor, base } = self.shape else {
+            return self.o;
+        };
+        let (s, c) = a.sin_cos();
+        let (st, ct) = ((h + base) / minor).sin_cos();
+        let out = add(mul(self.x, c), mul(self.y, s));
+        add(
+            self.o,
+            add(mul(out, major + minor * ct), mul(self.z, minor * st)),
+        )
     }
 
     /// The chart coordinates of a boundary point.
@@ -218,6 +371,14 @@ impl Surface {
                     side * (w * cos + rho * sin),
                 )
             }
+            Shape::Round { major, minor, .. } => {
+                let u = rho - major;
+                let away = u.hypot(pz) - minor;
+                if rho <= AT_APEX * size && away.abs() <= OFF * size {
+                    return Ok(At::Apex);
+                }
+                (away, py.atan2(px), pz.atan2(u) * minor)
+            }
         };
         if away.abs() <= OFF * size && a.is_finite() && h.is_finite() {
             Ok(At::Chart(a, h))
@@ -226,13 +387,17 @@ impl Surface {
         }
     }
 
-    fn normal(&self, a: f64) -> P3 {
+    fn normal(&self, a: f64, h: f64) -> P3 {
         let (s, c) = a.sin_cos();
         let out = add(mul(self.x, c), mul(self.y, s));
         match self.shape {
             Shape::Plane => self.z,
             Shape::Cylinder { .. } => out,
             Shape::Cone { sin, cos, .. } => sub(mul(out, cos), mul(self.z, sin)),
+            Shape::Round { minor, base, .. } => {
+                let (st, ct) = ((h + base) / minor).sin_cos();
+                add(mul(out, ct), mul(self.z, st))
+            }
         }
     }
 
@@ -242,6 +407,9 @@ impl Surface {
             Shape::Plane => 1.0,
             Shape::Cylinder { r } => r,
             Shape::Cone { sin, .. } => h.abs() * sin,
+            Shape::Round { major, minor, base } => {
+                (major + minor * ((h + base) / minor).cos()).abs()
+            }
         }
     }
 }
@@ -260,6 +428,8 @@ struct Raw {
     lp: usize,
     /// Whether the loop walks it left to right.
     fwd: bool,
+    /// Whether the loop walks the very same piece back: an edge used twice.
+    twice: bool,
 }
 
 impl Raw {
@@ -270,6 +440,7 @@ impl Raw {
             p: [p0, p1],
             lp,
             fwd: true,
+            twice: false,
         }
     }
 
@@ -278,7 +449,7 @@ impl Raw {
             self.a.reverse();
             self.h.reverse();
             self.p.reverse();
-            self.fwd = false;
+            self.fwd = !self.fwd;
         }
         self
     }
@@ -287,17 +458,22 @@ impl Raw {
 /// The loops' pieces, with the angle followed continuously along each loop.
 fn boundary(surface: &Surface, loops: &[Vec<P3>], size: f64) -> Result<Vec<Raw>, Unfilled> {
     // The angle nearest to `from` that points the way `a` does.
-    let follow = |from: f64, a: f64| {
-        if !surface.turns() {
+    let follow = |turn: Option<f64>, from: f64, a: f64| {
+        let Some(turn) = turn else {
             return Ok(a);
-        }
-        let d = (a - from + TURN / 2.0).rem_euclid(TURN) - TURN / 2.0;
-        if d.abs() > STEP * TURN {
+        };
+        let d = (a - from + turn / 2.0).rem_euclid(turn) - turn / 2.0;
+        if d.abs() > STEP * turn {
             return Err(Unfilled::Winding);
         }
         Ok(from + d)
     };
     let apex = surface.o;
+    let around = surface.turns().then_some(TURN);
+    let rise = surface.rise();
+    let round = matches!(surface.shape, Shape::Round { .. });
+    // How often the loops go around, signed, in `a` and `h`.
+    let mut net = [0.0f64; 2];
     let mut raw = Vec::new();
     // Loops going once around the axis.
     let mut rims = 0;
@@ -308,8 +484,11 @@ fn boundary(surface: &Surface, loops: &[Vec<P3>], size: f64) -> Result<Vec<Raw>,
             at.push(surface.place(*p, size)?);
         }
         let is_apex = |i: usize| matches!(at[i % n], At::Apex);
-        if n == 1 && is_apex(0) {
+        if n == 1 && (round || is_apex(0)) {
             continue;
+        }
+        if round && (0..n).any(is_apex) {
+            return Err(Unfilled::Apex);
         }
         if n < 2 {
             return Err(Unfilled::Apex);
@@ -326,9 +505,9 @@ fn boundary(surface: &Surface, loops: &[Vec<P3>], size: f64) -> Result<Vec<Raw>,
                 }
                 return Err(Unfilled::Apex);
             };
-            let a = match walk.last() {
-                Some(prev) => follow(prev.0, a)?,
-                None => a,
+            let (a, h) = match walk.last() {
+                Some(prev) => (follow(around, prev.0, a)?, follow(rise, prev.1, h)?),
+                None => (a, h),
             };
             walk.push((a, h, lp[i % n]));
         }
@@ -345,17 +524,32 @@ fn boundary(surface: &Surface, loops: &[Vec<P3>], size: f64) -> Result<Vec<Raw>,
             raw.push(Raw::new(down, up, li));
             raw.push(Raw::new(up, head, li));
         } else {
-            let end = follow(tail.0, head.0)?;
+            let end = follow(around, tail.0, head.0)?;
+            let top = follow(rise, tail.1, head.1)?;
+            if round {
+                let turns = [
+                    (end - head.0) / TURN,
+                    rise.map_or(0.0, |r| (top - head.1) / r),
+                ];
+                for k in 0..2 {
+                    net[k] += turns[k].round();
+                }
+            }
             match ((end - head.0) / TURN).round().abs() {
                 _ if !surface.turns() => {}
                 0.0 => {}
                 1.0 => rims += 1,
                 _ => return Err(Unfilled::Winding),
             }
-            raw.push(Raw::new(tail, (end, head.1, head.2), li));
+            raw.push(Raw::new(tail, (end, top, head.2), li));
         }
     }
-    if rims % 2 == 1 {
+    if round {
+        // Rims facing the same way bound nothing; a rim's far side is a pole.
+        if net[0].abs() > if rise.is_some() { 0.0 } else { 1.0 } || net[1] != 0.0 {
+            return Err(Unfilled::Winding);
+        }
+    } else if rims % 2 == 1 {
         // One rim around a cone: the face closes at the apex.
         if !matches!(surface.shape, Shape::Cone { .. }) {
             return Err(Unfilled::Winding);
@@ -391,6 +585,544 @@ fn one_turn(raw: Vec<Raw>) -> Vec<Raw> {
     out
 }
 
+// ---------- a round surface: rows and bands ----------
+
+/// Angles this close are one: on a large surface, by its radius.
+fn turn_snap(surface: &Surface, size: f64) -> f64 {
+    match surface.shape {
+        Shape::Round { major, minor, .. } => SNAP.min(SNAP * size / (major + minor)),
+        _ => SNAP,
+    }
+}
+
+/// Heights this close are one: around a tube, by no more than the tube.
+fn rise_snap(surface: &Surface, size: f64) -> f64 {
+    match surface.shape {
+        Shape::Round { minor, .. } => SNAP * size.min(minor),
+        _ => SNAP * size,
+    }
+}
+
+/// More rows, or more pieces of rows, than this and the face is not real.
+const MOST: usize = 1_000_000;
+
+/// The most the edge lines turn from one point to the next, about.
+const LINE_STEP: f64 = 0.08;
+/// How far a triangle inside the face may stray from the surface, by the edge
+/// lines' own bound: finer costs triangles and brings the area no closer.
+const INNER_SAG: f64 = 4.0;
+/// The same by the smaller of the two radii: a coarser narrow fillet crinkles
+/// between its two edges.
+const INNER: f64 = 5e-3;
+
+/// The angle between two points inside the face, on a circle of radius `r` lying in
+/// a surface whose smaller radius is `least`. `sag` bounds how far the edge lines
+/// stray from their curves; 0 for no bound.
+fn step(r: f64, least: f64, sag: f64) -> f64 {
+    // The angle whose chord strays that far from the circle.
+    let chord = |off: f64| (8.0 * off / r).sqrt();
+    let (mut edge, mut off) = (LINE_STEP, INNER * least);
+    if sag > 0.0 {
+        edge = edge.min(chord(sag));
+        off = off.min(INNER_SAG * sag);
+    }
+    edge.max(chord(off))
+}
+
+/// The axis, and a direction square to it, whose two poles lie farthest from the
+/// boundary: the file's own if that will do.
+fn clear_axis(o: P3, z: P3, x: P3, loops: &[Vec<P3>]) -> (P3, P3) {
+    let y = cross(z, x);
+    let clear = |d: P3| {
+        let worst = loops.iter().filter(|l| l.len() > 1).flatten().map(|p| {
+            let v = sub(*p, o);
+            dot(v, d).abs() / norm(v)
+        });
+        worst.fold(0.0, f64::max)
+    };
+    let mut best = (clear(z), z, x);
+    if best.0 > 0.9 {
+        for i in -2..=2 {
+            for j in -2..=2 {
+                for k in 0..=2 {
+                    let v = add(
+                        add(mul(x, f64::from(i)), mul(y, f64::from(j))),
+                        mul(z, f64::from(k)),
+                    );
+                    if norm(v) == 0.0 {
+                        continue;
+                    }
+                    let d = mul(v, 1.0 / norm(v));
+                    let c = clear(d);
+                    if c < best.0 {
+                        let side = if d[0].abs() < 0.6 {
+                            [1.0, 0.0, 0.0]
+                        } else {
+                            [0.0, 1.0, 0.0]
+                        };
+                        let e = sub(side, mul(d, dot(side, d)));
+                        best = (c, d, mul(e, 1.0 / norm(e)));
+                    }
+                }
+            }
+        }
+    }
+    (best.1, best.2)
+}
+
+/// The middle of the widest gap between `at`, which run around `turn`.
+fn widest_gap(mut at: Vec<f64>, turn: f64) -> f64 {
+    for v in &mut at {
+        *v = v.rem_euclid(turn);
+    }
+    at.sort_by(f64::total_cmp);
+    let (Some(&first), Some(&last)) = (at.first(), at.last()) else {
+        return 0.0;
+    };
+    let mut best = (first + turn - last, last);
+    for w in at.windows(2) {
+        if w[1] - w[0] > best.0 {
+            best = (w[1] - w[0], w[0]);
+        }
+    }
+    best.1 + 0.5 * best.0
+}
+
+/// Where the boundary passes a row: at `a`, going up or down.
+#[derive(Clone, Copy)]
+struct Pass {
+    a: f64,
+    up: bool,
+    p: P3,
+    lp: usize,
+}
+
+/// Mark the pieces that one loop walks both ways. A tip past a corner comes close
+/// to that, but only an edge used twice has the very same points.
+fn mark_seams(raw: &mut [Raw]) {
+    let key = |s: &Raw, i: usize, j: usize| (s.lp, [s.p[i], s.p[j]].map(|p| p.map(f64::to_bits)));
+    let all: HashSet<_> = raw.iter().map(|s| key(s, 0, 1)).collect();
+    for s in raw {
+        s.twice = s.p[0] != s.p[1] && all.contains(&key(s, 1, 0));
+    }
+}
+
+/// The heights that cut a face lying from `bottom` to `top` into about `n` even
+/// steps, each moved between the boundary's points. Where the face does not reach
+/// there are none.
+fn place_rows(
+    raw: &[Raw],
+    face: &Upright,
+    [bottom, top]: [f64; 2],
+    n: f64,
+    closed: bool,
+) -> Result<Vec<f64>, Unfilled> {
+    let mut hs: Vec<f64> = raw
+        .iter()
+        .flat_map(|s| s.h)
+        .map(|h| if closed && h > top { h - top } else { h })
+        .collect();
+    hs.sort_by(f64::total_cmp);
+    let high = (top - bottom) / n;
+    let mut rows = vec![bottom];
+    let (first, last) = (
+        hs.first().copied().unwrap_or(top),
+        hs.last().copied().unwrap_or(top),
+    );
+    let mut k = 1.0;
+    while k < n {
+        let h = bottom + k * high;
+        // Past the boundary's ends the face is all there or not at all.
+        if h < first - high && !face.inside(h, closed) {
+            k = ((first - bottom) / high - 1.0).floor().max(k + 1.0);
+            continue;
+        }
+        if h > last + high && !face.inside(h, closed) {
+            break;
+        }
+        let (lo, hi) = (h - 0.3 * high, h + 0.3 * high);
+        let i = hs.partition_point(|v| *v < lo);
+        let mut best = (0.0, h);
+        let mut from = lo;
+        for v in hs[i..].iter().copied().take_while(|v| *v < hi).chain([hi]) {
+            if v - from > best.0 {
+                best = (v - from, 0.5 * (from + v));
+            }
+            from = v;
+        }
+        rows.push(best.1);
+        if rows.len() > MOST {
+            return Err(Unfilled::Vast);
+        }
+        k += 1.0;
+    }
+    rows.push(top);
+    Ok(rows)
+}
+
+/// A band's pieces of the boundary, for every band.
+type Pieces = Vec<Vec<Raw>>;
+
+/// The boundary's pieces cut at the rows they pass, by band, and those passes, by
+/// row.
+fn cut_at_rows(
+    raw: &[Raw],
+    rows: &[f64],
+    closed: bool,
+) -> Result<(Pieces, Vec<Vec<Pass>>), Unfilled> {
+    let count = rows.len() - 1;
+    let mut bands: Vec<Vec<Raw>> = vec![Vec::new(); count];
+    let mut passes: Vec<Vec<Pass>> = vec![Vec::new(); count + 1];
+    for s in raw {
+        let up = s.h[1] >= s.h[0];
+        let (lo, hi) = (s.h[0].min(s.h[1]), s.h[0].max(s.h[1]));
+        // From the lower end upwards; past a closed tube's cut it goes on from 0.
+        let ends = if up { [0, 1] } else { [1, 0] };
+        let at = |h: f64| {
+            let t = if hi > lo { (h - lo) / (hi - lo) } else { 0.0 };
+            let [i, j] = ends;
+            (s.a[i] + (s.a[j] - s.a[i]) * t, lerp(s.p[i], s.p[j], t))
+        };
+        let mut lift = 0.0;
+        let mut i = rows.partition_point(|r| *r < lo).max(1) - 1;
+        if i + 1 < rows.len() && rows[i + 1] <= lo {
+            i += 1;
+        }
+        let mut from = (s.a[ends[0]], lo, s.p[ends[0]]);
+        loop {
+            if i >= count {
+                if !closed {
+                    return Err(Unfilled::OffSurface);
+                }
+                i = 0;
+                lift += rows[count];
+            }
+            let above = rows[i + 1] + lift;
+            let (to, last) = if hi < above {
+                ((s.a[ends[1]], hi, s.p[ends[1]]), true)
+            } else {
+                let (a, p) = at(above);
+                ((a, above, p), false)
+            };
+            let ab = [(from.0, from.1 - lift, from.2), (to.0, to.1 - lift, to.2)];
+            let [l, r] = if up { ab } else { [ab[1], ab[0]] };
+            bands[i].push(Raw {
+                a: [l.0, r.0],
+                h: [l.1, r.1],
+                p: [l.2, r.2],
+                lp: s.lp,
+                fwd: s.fwd,
+                twice: s.twice,
+            });
+            if last {
+                break;
+            }
+            passes[i + 1].push(Pass {
+                a: to.0,
+                up: up == s.fwd,
+                p: to.2,
+                lp: s.lp,
+            });
+            from = to;
+            i += 1;
+        }
+    }
+    if closed {
+        passes[0] = passes[count].clone();
+    }
+    Ok((bands, passes))
+}
+
+/// A round face cut along rows of constant `h` into bands no higher than a chord
+/// may be, each with the pieces of its two rows inside the face as its boundary.
+/// Loops keep the face on their left, seen from outside the surface.
+fn round_bands(
+    surface: &mut Surface,
+    mut raw: Vec<Raw>,
+    size: f64,
+    sag: f64,
+    flip: bool,
+) -> Result<Vec<Band>, Unfilled> {
+    let Shape::Round { major, minor, .. } = surface.shape else {
+        return Err(Unfilled::Surface);
+    };
+    // Past this the face's points are no longer told apart.
+    if major.abs() + minor > 1e12 * size {
+        return Err(Unfilled::Vast);
+    }
+    mark_seams(&mut raw);
+    let rise = surface.rise();
+    // Angles start, and a closed tube is cut, where the boundary has no points.
+    let a0 = widest_gap(raw.iter().map(|s| s.a[0]).collect(), TURN);
+    let (s0, c0) = a0.sin_cos();
+    let x = add(mul(surface.x, c0), mul(surface.y, s0));
+    surface.y = sub(mul(surface.y, c0), mul(surface.x, s0));
+    surface.x = x;
+    let mut low = 0.0;
+    if let Some(turn) = rise {
+        low = widest_gap(raw.iter().map(|s| s.h[0]).collect(), turn);
+        surface.shape = Shape::Round {
+            major,
+            minor,
+            base: low,
+        };
+    }
+    for s in &mut raw {
+        s.fwd ^= flip;
+        s.a = s.a.map(|a| a - a0);
+        s.h = s.h.map(|h| h - low);
+    }
+    let mut raw = one_turn(raw);
+    let (bottom, top) = match rise {
+        Some(turn) => (0.0, turn),
+        None => {
+            let end = minor * (-major / minor).max(-1.0).acos();
+            (-end, end)
+        }
+    };
+    for s in &mut raw {
+        if let Some(turn) = rise {
+            let k = (s.h[0].min(s.h[1]) / turn).floor() * turn;
+            s.h = s.h.map(|h| (h - k).max(0.0));
+        } else {
+            // Close to the axis a point a little off the surface may lie past its end.
+            let past = 1e-6 * (top - bottom);
+            s.h = s.h.map(|h| h.clamp(bottom + past, top - past));
+        }
+    }
+    let face = Upright::find(&raw, rise_snap(surface, size), rise);
+    // Of the tube, or of a needle within the axis' crossing where it is widest.
+    let least = minor.min(major + minor);
+    let steps = (top - bottom) / (minor * step(minor, least, sag));
+    let closed = rise.is_some();
+    let rows = place_rows(&raw, &face, [bottom, top], steps.ceil().max(3.0), closed)?;
+    let count = rows.len() - 1;
+    let (bands, mut passes) = cut_at_rows(&raw, &rows, closed)?;
+    let snap = turn_snap(surface, size);
+    let wide = TURN / (TURN / step(major + minor, least, sag)).ceil();
+    let mut cells = 0;
+    let mut lines = Vec::with_capacity(count + 1);
+    for (i, list) in passes.iter_mut().enumerate() {
+        let h = rows[i];
+        without_seams(list, 2.0 * snap);
+        let known = (face.a, face.inside(h, closed));
+        let pieces = row_pieces(surface, h, list, known, wide, MOST - cells)?;
+        cells += pieces.len();
+        lines.push(pieces);
+    }
+    // Seams found outside and inside the face.
+    let mut votes = [0; 2];
+    for (band, line) in bands.iter().zip(&lines) {
+        for s in band.iter().filter(|s| s.twice) {
+            votes[usize::from(seam_inside(s, band, line))] += 1;
+        }
+    }
+    if votes[0] > votes[1] {
+        return Err(Unfilled::Side);
+    }
+    Ok(bands
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut raw)| {
+            raw.extend_from_slice(&lines[i]);
+            raw.extend_from_slice(&lines[i + 1]);
+            let above = if closed && i + 1 == count { 0 } else { i + 1 };
+            Band {
+                raw,
+                rows: [Some((i, rows[i])), Some((above, rows[i + 1]))],
+            }
+        })
+        .filter(|b| !b.raw.is_empty())
+        .collect())
+}
+
+/// Whether a seam's piece lies in the face: `line` is the face's part of the row
+/// below its band, and every piece of the boundary between the two changes sides.
+fn seam_inside(seam: &Raw, band: &[Raw], line: &[Raw]) -> bool {
+    let (a, h) = (0.5 * (seam.a[0] + seam.a[1]), 0.5 * (seam.h[0] + seam.h[1]));
+    let below = band.iter().filter(|t| {
+        !t.twice
+            && t.a[0] <= a
+            && a < t.a[1]
+            && t.h[0] + (t.h[1] - t.h[0]) * (a - t.a[0]) / (t.a[1] - t.a[0]) < h
+    });
+    line.iter().any(|s| s.a[0] <= a && a <= s.a[1]) != (below.count() % 2 == 1)
+}
+
+/// Drop the passes of a slit or a seam, which one loop walks both ways.
+fn without_seams(list: &mut Vec<Pass>, snap: f64) {
+    list.sort_by(|s, t| s.a.total_cmp(&t.a));
+    let mut out: Vec<Pass> = Vec::with_capacity(list.len());
+    for t in list.drain(..) {
+        let twin = (0..out.len())
+            .rev()
+            .take_while(|&i| t.a - out[i].a <= snap)
+            .find(|&i| out[i].lp == t.lp && out[i].up != t.up);
+        match twin {
+            Some(i) => {
+                out.remove(i);
+            }
+            None => out.push(t),
+        }
+    }
+    *list = out;
+}
+
+/// The parts of a row inside the face, in steps of at most `wide`. `known` is a
+/// place on it and whether that is inside, if some piece of the boundary tells.
+/// More than `most` of them are refused before they are made.
+fn row_pieces(
+    surface: &Surface,
+    h: f64,
+    passes: &[Pass],
+    known: (Option<f64>, bool),
+    wide: f64,
+    most: usize,
+) -> Result<Vec<Raw>, Unfilled> {
+    let mut out = Vec::new();
+    let end = |a: f64| (a, h, surface.point(a, h));
+    let mut run = |from: (f64, f64, P3), to: (f64, f64, P3)| {
+        if (to.0 - from.0) / wide + 2.0 > (most - out.len()) as f64 {
+            return Err(Unfilled::Vast);
+        }
+        let mut last = from;
+        let mut k = (from.0 / wide + 0.3).ceil();
+        while k * wide < to.0 - 0.3 * wide {
+            let next = end(k * wide);
+            if next.0 > last.0 {
+                out.push(Raw::new(last, next, NO_LOOP));
+                last = next;
+            }
+            k += 1.0;
+        }
+        out.push(Raw::new(last, to, NO_LOOP));
+        Ok(())
+    };
+    if passes.len() % 2 == 1 {
+        return Err(Unfilled::Parity);
+    }
+    // Each pass is a change of side. Without a known place all are upright: the face
+    // lies left of the boundary, before it going up and after it going down.
+    let mut inside = match known {
+        (Some(a), inside) => inside != (passes.iter().filter(|p| p.a <= a).count() % 2 == 1),
+        (None, inside) => passes.first().map_or(inside, |p| p.up),
+    };
+    let mut from = end(0.0);
+    for p in passes {
+        let to = (p.a, h, p.p);
+        if inside {
+            run(from, to)?;
+        }
+        inside = !inside;
+        from = to;
+    }
+    if inside {
+        run(from, end(TURN))?;
+    }
+    Ok(out)
+}
+
+/// The boundary along one line `a = const`: where a row that meets no boundary
+/// lies in the face.
+struct Upright {
+    /// Where the line is, unless nothing but seams and upright pieces bounds the face.
+    a: Option<f64>,
+    /// Heights, and whether the face lies above.
+    at: Vec<(f64, bool)>,
+}
+
+impl Upright {
+    fn find(raw: &[Raw], snap: f64, rise: Option<f64>) -> Upright {
+        // The widest piece first: its middle is the farthest from any upright one.
+        let ends = raw.iter().flat_map(|s| s.a);
+        let (lo, hi) = ends.fold((TURN, 0.0f64), |e, a| (e.0.min(a), e.1.max(a)));
+        // Rounding gives an upright piece a width too.
+        let least = 1e-6 * (hi - lo);
+        let mut wide: Vec<&Raw> = raw.iter().filter(|s| s.a[1] - s.a[0] > least).collect();
+        wide.sort_by(|s, t| (t.a[1] - t.a[0]).total_cmp(&(s.a[1] - s.a[0])));
+        for s in wide {
+            // Off its middle, where a row half way between two points may pass.
+            let a = s.a[0] + 0.38 * (s.a[1] - s.a[0]);
+            let mut at: Vec<(f64, &Raw)> = raw
+                .iter()
+                // Two pieces that meet there count once.
+                .filter(|t| t.a[0] <= a && a < t.a[1])
+                .map(|t| {
+                    let h = t.h[0] + (t.h[1] - t.h[0]) * (a - t.a[0]) / (t.a[1] - t.a[0]);
+                    // A closed tube goes on from 0 past its cut.
+                    (rise.map_or(h, |turn| h.rem_euclid(turn)), t)
+                })
+                .collect();
+            at.sort_by(|s, t| s.0.total_cmp(&t.0));
+            let mut left: Vec<(f64, &Raw)> = Vec::new();
+            for t in at {
+                let twin = (0..left.len())
+                    .rev()
+                    .take_while(|&i| t.0 - left[i].0 <= snap)
+                    .find(|&i| left[i].1.lp == t.1.lp && left[i].1.fwd != t.1.fwd);
+                match twin {
+                    Some(i) => {
+                        left.remove(i);
+                    }
+                    None => left.push(t),
+                }
+            }
+            if !left.is_empty() {
+                return Upright {
+                    a: Some(a),
+                    at: left.into_iter().map(|t| (t.0, t.1.fwd)).collect(),
+                };
+            }
+        }
+        Upright {
+            a: None,
+            at: Vec::new(),
+        }
+    }
+
+    fn inside(&self, h: f64, closed: bool) -> bool {
+        let below = self.at.iter().rev().find(|s| s.0 <= h);
+        match (below, self.at.first(), self.at.last()) {
+            (Some(s), ..) => s.1,
+            (None, _, Some(s)) if closed => s.1,
+            (None, Some(s), _) => !s.1,
+            _ => true,
+        }
+    }
+}
+
+/// Fill a convex ring, walked counter-clockwise, that may have points along its
+/// sides: always cut off the corner with the shortest diagonal. Points on one side
+/// share a coordinate exactly, so corners need no tolerance.
+fn ears(mesh: &mut FaceMesh, mut ring: Vec<((f64, f64), u32)>, across: f64) {
+    let turn = |[a, b, c]: [(f64, f64); 3]| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    while ring.len() >= 3 {
+        let n = ring.len();
+        let at = |i: usize| ring[i % n].0;
+        let mut best: Option<(usize, f64)> = None;
+        for i in 0..n {
+            let (a, c) = (at(i + n - 1), at(i + 1));
+            let long = ((a.0 - c.0) * across).hypot(a.1 - c.1);
+            if best.is_some_and(|b| b.1 <= long) || turn([a, at(i), c]) <= 0.0 {
+                continue;
+            }
+            // What is left must not lie on one line.
+            let rest =
+                |same: fn((f64, f64), (f64, f64)) -> bool| (2..n).any(|k| !same(at(i + k), c));
+            if n == 3 || rest(|p, q| p.0 == q.0) && rest(|p, q| p.1 == q.1) {
+                best = Some((i, long));
+            }
+        }
+        let Some((i, _)) = best else { return };
+        let t = [i + n - 1, i, i + 1].map(|k| ring[k % n].1);
+        let [a, b, c] = t.map(|v| mesh.pos[v as usize]);
+        if a != b && b != c && a != c {
+            mesh.tri.push(t);
+        }
+        ring.remove(i);
+    }
+}
+
 // ---------- columns and shared vertices ----------
 
 /// A boundary piece between two columns, left to right.
@@ -420,23 +1152,40 @@ struct Strip {
     c: [usize; 2],
 }
 
+/// The part of a face between two rows, or all of a face without rows.
+struct Band {
+    raw: Vec<Raw>,
+    /// The rows below and above: which one, and at what height.
+    rows: [Option<(usize, f64)>; 2],
+}
+
+/// The triangles so far, and each row's vertices by `a`.
+#[derive(Default)]
+struct Out {
+    mesh: FaceMesh,
+    rows: Vec<Vec<(f64, u32)>>,
+}
+
+/// A strip's end: the column, the lower and the upper corner.
+type End = (usize, (f64, u32), (f64, u32));
+
 struct Chart<'a> {
     surface: &'a Surface,
     size: f64,
+    rows: [Option<(usize, f64)>; 2],
     /// The distinct `a` of the boundary's points.
     cols: Vec<f64>,
     /// Each column's vertices, bottom to top, as (height, index). Strips on both
     /// sides of a column use the same ones, which leaves no cracks.
     verts: Vec<Vec<(f64, u32)>>,
-    mesh: FaceMesh,
 }
 
 impl<'a> Chart<'a> {
-    fn new(surface: &'a Surface, size: f64, raw: &[Raw]) -> Self {
-        let mut all: Vec<f64> = raw.iter().flat_map(|s| s.a).collect();
+    fn new(surface: &'a Surface, size: f64, band: &Band) -> Self {
+        let mut all: Vec<f64> = band.raw.iter().flat_map(|s| s.a).collect();
         let mut snap = SNAP * size;
         if surface.turns() {
-            snap = SNAP;
+            snap = turn_snap(surface, size);
             all.extend([0.0, TURN]);
         }
         all.sort_by(f64::total_cmp);
@@ -449,15 +1198,15 @@ impl<'a> Chart<'a> {
         Chart {
             surface,
             size,
+            rows: band.rows,
             verts: vec![Vec::new(); cols.len()],
             cols,
-            mesh: FaceMesh::default(),
         }
     }
 
     /// Heights this close are one.
     fn snap(&self) -> f64 {
-        SNAP * self.size
+        rise_snap(self.surface, self.size)
     }
 
     /// Where a column's vertices are kept: a turn's two ends are one column.
@@ -469,7 +1218,7 @@ impl<'a> Chart<'a> {
         }
     }
 
-    fn vertex(&mut self, c: usize, h: f64, p: P3) -> u32 {
+    fn vertex(&mut self, out: &mut Out, c: usize, h: f64, p: P3) -> u32 {
         let snap = self.snap();
         let home = self.home(c);
         let i = self.verts[home].partition_point(|v| v.0 < h - snap);
@@ -478,19 +1227,39 @@ impl<'a> Chart<'a> {
                 return v.1;
             }
         }
-        let id = self.mesh.pos.len() as u32;
-        self.mesh.pos.push(p);
-        self.mesh.nor.push(self.surface.normal(self.cols[c]));
+        let a = self.cols[home];
+        // On a row, the band beyond it may have made the vertex already.
+        let off = |r: &&(usize, f64)| (r.1 - h).abs();
+        let row = self.rows.iter().flatten().filter(|r| off(r) <= snap);
+        let row = row.min_by(|r, s| off(r).total_cmp(&off(s)));
+        let mut at = None;
+        if let Some(&(row, _)) = row {
+            let near = 2.0 * turn_snap(self.surface, self.size);
+            let k = out.rows[row].partition_point(|v| v.0 < a - near);
+            match out.rows[row].get(k) {
+                Some(v) if v.0 <= a + near => {
+                    self.verts[home].insert(i, (h, v.1));
+                    return v.1;
+                }
+                _ => at = Some((row, k)),
+            }
+        }
+        let id = out.mesh.pos.len() as u32;
+        out.mesh.pos.push(p);
+        out.mesh.nor.push(self.surface.normal(self.cols[c], h));
         self.verts[home].insert(i, (h, id));
+        if let Some((row, k)) = at {
+            out.rows[row].insert(k, (a, id));
+        }
         id
     }
 
     /// The boundary pieces that span columns, by their first one.
-    fn segments(&mut self, raw: &[Raw]) -> Vec<Seg> {
+    fn segments(&mut self, out: &mut Out, raw: &[Raw]) -> Vec<Seg> {
         let mut segs = Vec::with_capacity(raw.len());
         for s in raw {
             let c = s.a.map(|a| self.cols.partition_point(|c| *c <= a) - 1);
-            let v = [0, 1].map(|k| self.vertex(c[k], s.h[k], s.p[k]));
+            let v = [0, 1].map(|k| self.vertex(out, c[k], s.h[k], s.p[k]));
             if c[0] != c[1] {
                 segs.push(Seg {
                     c,
@@ -507,16 +1276,26 @@ impl<'a> Chart<'a> {
     }
 
     /// A segment's vertex on column `c`, as (height, index).
-    fn on_column(&mut self, s: &Seg, c: usize) -> (f64, u32) {
+    fn on_column(&mut self, out: &mut Out, s: &Seg, c: usize) -> (f64, u32) {
         for k in 0..2 {
             if c == s.c[k] {
                 return (s.h[k], s.v[k]);
             }
         }
         let a = self.cols[c];
-        let [p0, p1] = s.v.map(|v| self.mesh.pos[v as usize]);
         let h = s.height(a);
-        (h, self.vertex(c, h, lerp(p0, p1, s.t(a))))
+        let p = if self.on_row(s) {
+            self.surface.point(a, h)
+        } else {
+            let [p0, p1] = s.v.map(|v| out.mesh.pos[v as usize]);
+            lerp(p0, p1, s.t(a))
+        };
+        (h, self.vertex(out, c, h, p))
+    }
+
+    /// Whether a piece is a row's and not the boundary's.
+    fn on_row(&self, s: &Seg) -> bool {
+        s.lp == NO_LOOP && self.rows[0].is_some()
     }
 
     /// The vertices on column `c` from `lo` up to `hi`.
@@ -531,28 +1310,71 @@ impl<'a> Chart<'a> {
                 .take_while(|v| v.0 < hi.0 - snap)
                 .filter(|v| v.1 != lo.1 && v.1 != hi.1),
         );
-        if hi.1 != lo.1 {
+        if hi.1 != lo.1 || hi.0 > lo.0 + snap {
             out.push(hi);
         }
         out
     }
 
-    fn triangulate(&mut self, segs: &[Seg], strips: &[Strip]) {
-        // Every strip's corners first, so that a column is complete before any
-        // strip reads its vertices.
-        let corners: Vec<_> = strips
+    /// Every strip's corners, and whether its lower and upper piece is a row's.
+    fn corners(
+        &mut self,
+        out: &mut Out,
+        segs: &[Seg],
+        strips: &[Strip],
+    ) -> Vec<([End; 2], [bool; 2])> {
+        strips
             .iter()
             .map(|s| {
-                s.c.map(|c| {
-                    let lo = self.on_column(&segs[s.lower], c);
-                    let hi = self.on_column(&segs[s.upper], c);
+                let ends = s.c.map(|c| {
+                    let lo = self.on_column(out, &segs[s.lower], c);
+                    let hi = self.on_column(out, &segs[s.upper], c);
                     (c, lo, hi)
-                })
+                });
+                (ends, [s.lower, s.upper].map(|i| self.on_row(&segs[i])))
             })
-            .collect();
+            .collect()
+    }
+
+    /// A row's vertices strictly between two columns.
+    fn along(&self, out: &Out, row: usize, [l, r]: [usize; 2]) -> Vec<(f64, u32)> {
+        let near = 2.0 * turn_snap(self.surface, self.size);
+        let list = &out.rows[row];
+        let from = list.partition_point(|v| v.0 <= self.cols[l] + near);
+        list[from..]
+            .iter()
+            .take_while(|v| v.0 < self.cols[r] - near)
+            .copied()
+            .collect()
+    }
+
+    fn triangulate(self, out: &mut Out, corners: Vec<([End; 2], [bool; 2])>) {
         let flip = matches!(self.surface.shape, Shape::Cone { side, .. } if side < 0.0);
-        for ends in corners {
+        for (ends, on_row) in corners {
+            let cols = [ends[0].0, ends[1].0];
+            let extra = [0, 1].map(|k| match self.rows[k] {
+                Some((row, h)) if on_row[k] => self
+                    .along(out, row, cols)
+                    .into_iter()
+                    .map(|(a, v)| ((a, h), v))
+                    .collect(),
+                _ => Vec::new(),
+            });
             let [l, r] = ends.map(|(c, lo, hi)| self.side(c, lo, hi));
+            if !(extra[0].is_empty() && extra[1].is_empty()) {
+                let [al, ar] = cols.map(|c| self.cols[c]);
+                let [bottom, top] = extra;
+                let mut ring: Vec<((f64, f64), u32)> = bottom;
+                ring.extend(r.iter().map(|v| ((ar, v.0), v.1)));
+                ring.extend(top.into_iter().rev());
+                ring.extend(l.iter().rev().map(|v| ((al, v.0), v.1)));
+                ears(
+                    &mut out.mesh,
+                    ring,
+                    self.surface.across(0.5 * (l[0].0 + r[0].0)),
+                );
+                continue;
+            }
             // Climb both sides, always the one whose next vertex is lower.
             let (mut i, mut j) = (0, 0);
             while i + 1 < l.len() || j + 1 < r.len() {
@@ -568,7 +1390,7 @@ impl<'a> Chart<'a> {
                     i += 1;
                     [l[i - 1].1, r[j].1, l[i].1]
                 };
-                let [a, b, c] = t.map(|v| self.mesh.pos[v as usize]);
+                let [a, b, c] = t.map(|v| out.mesh.pos[v as usize]);
                 // The apex is one point at many angles.
                 if a == b || b == c || a == c {
                     continue;
@@ -576,7 +1398,7 @@ impl<'a> Chart<'a> {
                 if flip {
                     t.swap(1, 2);
                 }
-                self.mesh.tri.push(t);
+                out.mesh.tri.push(t);
             }
         }
     }
@@ -584,13 +1406,49 @@ impl<'a> Chart<'a> {
 
 // ---------- the sweep ----------
 
+/// Pieces of the boundary this close, by the face's size, may be meant as one.
+const LEVEL: f64 = 1e-4;
+/// The length, by the face's size, over which such pieces may contradict each other.
+const DOUBLED: f64 = 1e-2;
+
+/// Where the material lies along the loops, summed up over the sweep.
+struct Sides {
+    /// The area on either side of each loop, right and left.
+    area: Vec<[f64; 2]>,
+    /// The area between pieces that change places.
+    crossed: f64,
+    /// Pieces paired at about one height: their loops, whether both are walked the
+    /// same way, and how long they run.
+    level: Vec<([usize; 2], bool, f64)>,
+}
+
+impl Sides {
+    /// Whether each loop keeps to one side: the left one if `left`.
+    fn check(&self, size: f64, left: bool) -> Result<(), Unfilled> {
+        let lesser = |s: &[f64; 2]| if left { s[0] } else { s[0].min(s[1]) };
+        let wrong = self.crossed + self.area.iter().map(lesser).sum::<f64>();
+        // Two outlines on one line with the material on the same side of both lie one
+        // over the other, though next to no area lies between them.
+        let turned = |l: usize| !left && self.area[l][0] > self.area[l][1];
+        let doubled = self
+            .level
+            .iter()
+            .filter(|(l, one_way, _)| *one_way == (turned(l[0]) == turned(l[1])));
+        let long: f64 = doubled.map(|d| d.2).sum();
+        if wrong > CROSS * size * size || long > DOUBLED * size {
+            return Err(Unfilled::Crossing);
+        }
+        Ok(())
+    }
+}
+
 /// Pair the boundary pieces over each slab between two columns into strips.
 ///
 /// The pairing alone would also fill a boundary that crosses itself. What tells it
 /// apart: walking along a loop, the material stays on one side, and where the
 /// boundary crosses, it changes sides. So the material on each loop's lesser side
 /// is summed up, and refused when it amounts to anything.
-fn sweep(chart: &Chart<'_>, segs: &[Seg], loops: usize) -> Result<Vec<Strip>, Unfilled> {
+fn sweep(chart: &Chart<'_>, segs: &[Seg], sides: &mut Sides) -> Result<Vec<Strip>, Unfilled> {
     let cols = &chart.cols;
     let snap = chart.snap();
     let mut strips = Vec::new();
@@ -601,9 +1459,6 @@ fn sweep(chart: &Chart<'_>, segs: &[Seg], loops: usize) -> Result<Vec<Strip>, Un
     // The segments with an open strip.
     let mut live: Vec<usize> = Vec::new();
     let mut next = 0;
-    // The material on either side of each loop, as area.
-    let mut sides = vec![[0.0f64; 2]; loops];
-    let mut wrong = 0.0;
     for c in 0..cols.len() - 1 {
         let (left, right) = (cols[c], cols[c + 1]);
         let mid = 0.5 * (left + right);
@@ -624,7 +1479,7 @@ fn sweep(chart: &Chart<'_>, segs: &[Seg], loops: usize) -> Result<Vec<Strip>, Un
                 let h = segs[w[0]].height(a);
                 let over = h - segs[w[1]].height(a);
                 if over > 0.0 {
-                    wrong += 0.25 * over * width(h);
+                    sides.crossed += 0.25 * over * width(h);
                 }
             }
         }
@@ -635,9 +1490,14 @@ fn sweep(chart: &Chart<'_>, segs: &[Seg], loops: usize) -> Result<Vec<Strip>, Un
             let (hl, hu) = (lower.height(mid), upper.height(mid));
             let area = (hu - hl) * width(0.5 * (hl + hu));
             for (s, on_left) in [(lower, lower.fwd), (upper, !upper.fwd)] {
-                if let Some(side) = sides.get_mut(s.lp) {
+                if let Some(side) = sides.area.get_mut(s.lp) {
                     side[usize::from(on_left)] += area;
                 }
+            }
+            if hu - hl <= LEVEL * chart.size && lower.lp != NO_LOOP && upper.lp != NO_LOOP {
+                let one_way = lower.fwd == upper.fwd;
+                let long = width(0.5 * (hl + hu));
+                sides.level.push(([lower.lp, upper.lp], one_way, long));
             }
             now.push(lo);
             if open[lo].is_some_and(|(u, _)| u == up) {
@@ -673,10 +1533,6 @@ fn sweep(chart: &Chart<'_>, segs: &[Seg], loops: usize) -> Result<Vec<Strip>, Un
                 c: [from, cols.len() - 1],
             });
         }
-    }
-    wrong += sides.iter().map(|s| s[0].min(s[1])).sum::<f64>();
-    if wrong > CROSS * chart.size * chart.size {
-        return Err(Unfilled::Crossing);
     }
     Ok(strips)
 }
@@ -717,7 +1573,7 @@ pub fn sub(a: P3, b: P3) -> P3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn add(a: P3, b: P3) -> P3 {
+pub fn add(a: P3, b: P3) -> P3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
@@ -729,7 +1585,7 @@ pub fn dot(a: P3, b: P3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn cross(a: P3, b: P3) -> P3 {
+pub fn cross(a: P3, b: P3) -> P3 {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],

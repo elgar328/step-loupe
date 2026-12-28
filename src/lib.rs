@@ -276,7 +276,12 @@ pub fn load_step(source: &Source, sink: &Sink) {
     let scene = model.scene();
     let (curves, size) = edge_curves(&scene);
     let sag = CURVE_SAG * size;
-    let mut b = Builder::new(sink, sag, edge_lines(curves, sag), FaceReader::new(&scene));
+    let mut b = Builder::new(
+        sink,
+        sag,
+        edge_lines(curves, sag),
+        FaceReader::new(&scene, sag),
+    );
     b.json.raw(r#"{"ok":true,"header":"#);
     b.json.value(&header);
     b.json.raw(r#","report":"#);
@@ -1257,24 +1262,39 @@ struct FaceReader<'a> {
     model: &'a model::StepModel,
     /// The model's angle unit in radians.
     angle: f64,
+    /// How far the edge lines stray from their curves at most, in model units.
+    sag: f64,
 }
 
 impl<'a> FaceReader<'a> {
-    fn new(scene: &Scene<'a>) -> Self {
+    fn new(scene: &Scene<'a>, sag: f64) -> Self {
         FaceReader {
             model: scene.model(),
             angle: scene.units().angle.map_or(1.0, |u| u.to_si),
+            sag,
         }
     }
 
     /// The face's triangles, or why there are none.
     fn fill(&self, face: &Face<'_>, lines: &EdgeLines) -> Result<FaceMesh, &'static str> {
         let carrier = self.carrier(face.surface().kind())?;
-        fill(&carrier, &face_loops(face, lines)?).map_err(tess::Unfilled::reason)
+        let round = matches!(carrier, Carrier::Round { .. });
+        let loops = face_loops(face, lines, round)?;
+        fill(&carrier, &loops, self.sag).map_err(tess::Unfilled::reason)
     }
 
     fn carrier(&self, kind: SurfaceKind<'_>) -> Result<Carrier, &'static str> {
         let frame = |r| self.frame(r).ok_or("surface without a placement");
+        let round = |at, major, minor, inner| {
+            frame(at).map(|(o, z, x)| Carrier::Round {
+                o,
+                z,
+                x,
+                major,
+                minor,
+                inner,
+            })
+        };
         Ok(match kind {
             SurfaceKind::Plane(s) => {
                 let (o, z, x) = frame(&s.position)?;
@@ -1289,6 +1309,11 @@ impl<'a> FaceReader<'a> {
                 let (o, z, x) = frame(&s.position)?;
                 let (r, half) = (s.radius, s.semi_angle * self.angle);
                 Carrier::Cone { o, z, x, r, half }
+            }
+            SurfaceKind::Spherical(s) => round(&s.position, 0.0, s.radius, false)?,
+            SurfaceKind::Toroidal(s) => round(&s.position, s.major_radius, s.minor_radius, false)?,
+            SurfaceKind::DegenerateToroidal(s) => {
+                round(&s.position, s.major_radius, s.minor_radius, !s.select_outer)?
             }
             _ => return Err("surface type not supported"),
         })
@@ -1334,7 +1359,14 @@ fn unit(v: P3) -> Option<P3> {
 
 /// The face's boundaries as closed polylines, each without its last point (which
 /// repeats the first). A vertex loop is its one point.
-fn face_loops(face: &Face<'_>, lines: &EdgeLines) -> Result<Vec<Vec<P3>>, &'static str> {
+///
+/// On a `round` surface one loop bounds two parts, so each is walked with the face
+/// on its left, seen from outside the surface, and a face without any is all of it.
+fn face_loops(
+    face: &Face<'_>,
+    lines: &EdgeLines,
+    round: bool,
+) -> Result<Vec<Vec<P3>>, &'static str> {
     let mut out = Vec::new();
     for bound in face.bounds() {
         if let Some(v) = bound.vertex() {
@@ -1380,9 +1412,12 @@ fn face_loops(face: &Face<'_>, lines: &EdgeLines) -> Result<Vec<Vec<P3>>, &'stat
         if lp.len() > 1 && first == last {
             lp.pop();
         }
+        if round && bound.orientation() != face.orientation() {
+            lp.reverse();
+        }
         out.push(lp);
     }
-    if out.is_empty() {
+    if out.is_empty() && !round {
         return Err("no boundary");
     }
     Ok(out)
@@ -1642,8 +1677,9 @@ mod tests {
     fn faces(model: &model::StepModel) -> Vec<(String, Result<FaceMesh, &'static str>)> {
         let scene = model.scene();
         let (curves, size) = edge_curves(&scene);
-        let lines = edge_lines(curves, CURVE_SAG * size);
-        let reader = FaceReader::new(&scene);
+        let sag = CURVE_SAG * size;
+        let lines = edge_lines(curves, sag);
+        let reader = FaceReader::new(&scene, sag);
         let one = |f: Face<'_>| {
             let kind = kind_name(&format!("{:?}", f.surface().kind()));
             (kind, reader.fill(&f, &lines))
@@ -1681,17 +1717,19 @@ mod tests {
                 }
             }
         }
-        assert_eq!(left, 14);
+        assert_eq!(left, 4);
         let want = [
-            ("Conical", 13, 34.172),
-            ("Cylindrical", 67, 472.020),
-            ("Plane", 62, 808.308),
+            ("Conical", 13, 34.172, 1e-3),
+            ("Cylindrical", 67, 472.020, 1e-3),
+            ("Plane", 62, 808.308, 1e-3),
+            ("Spherical", 4, 0.26753, 1e-2),
+            ("Toroidal", 6, 17.6370, 1e-2),
         ];
         assert_eq!(filled.len(), want.len());
-        for (kind, n, area) in want {
+        for (kind, n, area, off) in want {
             let (count, got) = filled[kind];
             assert_eq!(count, n, "{kind}");
-            assert!((got - area).abs() < 1e-3 * area, "{kind}: {got}");
+            assert!((got - area).abs() < off * area, "{kind}: {got}");
         }
     }
 
@@ -1760,6 +1798,88 @@ END-ISO-10303-21;
         assert!((area - want).abs() < 1e-3 * want, "{area}");
     }
 
+    /// One circle on a sphere bounds a cap and the rest: the flags tell which.
+    #[test]
+    fn sphere_side_by_its_flags() {
+        let head = CONE.split_once("#1=").expect("data").0;
+        let units = CONE.split_once("#29=").expect("units").1;
+        for (bound, sense, zones) in [
+            ("T", "T", 1.0),
+            ("F", "T", 3.0),
+            ("T", "F", 3.0),
+            ("F", "F", 1.0),
+        ] {
+            // Radius 2, cut one above its centre.
+            let text = format!(
+                "{head}\
+#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=CARTESIAN_POINT('',(0.,0.,1.));
+#3=DIRECTION('',(0.,0.,1.));
+#4=DIRECTION('',(1.,0.,0.));
+#5=AXIS2_PLACEMENT_3D('',#1,#3,#4);
+#6=AXIS2_PLACEMENT_3D('',#2,#3,#4);
+#7=CIRCLE('',#6,1.7320508075688772);
+#8=CARTESIAN_POINT('',(1.7320508075688772,0.,1.));
+#9=VERTEX_POINT('',#8);
+#10=EDGE_CURVE('',#9,#9,#7,.T.);
+#11=ORIENTED_EDGE('',*,*,#10,.T.);
+#12=EDGE_LOOP('',(#11));
+#13=FACE_BOUND('',#12,.{bound}.);
+#14=SPHERICAL_SURFACE('',#5,2.);
+#15=ADVANCED_FACE('',(#13),#14,.{sense}.);
+#27=OPEN_SHELL('',(#15));
+#28=SHELL_BASED_SURFACE_MODEL('',(#27));
+#29={units}"
+            );
+            let (model, _) = step_io::read(text.as_bytes()).expect("it reads");
+            let faces = faces(&model);
+            let [(_, Ok(m))] = faces.as_slice() else {
+                panic!("{bound} {sense}: {faces:?}");
+            };
+            let area: f64 = m.tri.iter().map(|t| 0.5 * norm(turn(m, *t))).sum();
+            // A zone's area goes by its height.
+            let want = zones * 4.0 * std::f64::consts::PI;
+            assert!((area - want).abs() < 1e-2 * want, "{bound} {sense}: {area}");
+        }
+    }
+
+    /// A tube wider than its ring, bounded by nothing but the point where it meets
+    /// the axis: the file names the part.
+    #[test]
+    fn torus_lobe_by_its_flag() {
+        let head = CONE.split_once("#1=").expect("data").0;
+        let units = CONE.split_once("#29=").expect("units").1;
+        // Radii 1 and 2: 2 pi r (R t + r sin t) over the tube's angles.
+        let end = 2.0 * std::f64::consts::PI / 3.0;
+        let area_of = |major: f64, t: f64| 8.0 * std::f64::consts::PI * (major * t + 2.0 * t.sin());
+        let within = std::f64::consts::PI - end;
+        for (outer, want) in [("T", area_of(1.0, end)), ("F", area_of(-1.0, within))] {
+            let text = format!(
+                "{head}\
+#1=CARTESIAN_POINT('',(0.,0.,0.));
+#3=DIRECTION('',(0.,0.,1.));
+#4=DIRECTION('',(1.,0.,0.));
+#5=AXIS2_PLACEMENT_3D('',#1,#3,#4);
+#8=CARTESIAN_POINT('',(0.,0.,1.7320508075688772));
+#9=VERTEX_POINT('',#8);
+#12=VERTEX_LOOP('',#9);
+#13=FACE_BOUND('',#12,.T.);
+#14=DEGENERATE_TOROIDAL_SURFACE('',#5,1.,2.,.{outer}.);
+#15=ADVANCED_FACE('',(#13),#14,.T.);
+#27=OPEN_SHELL('',(#15));
+#28=SHELL_BASED_SURFACE_MODEL('',(#27));
+#29={units}"
+            );
+            let (model, _) = step_io::read(text.as_bytes()).expect("it reads");
+            let faces = faces(&model);
+            let [(_, Ok(m))] = faces.as_slice() else {
+                panic!("{outer}: {faces:?}");
+            };
+            let area: f64 = m.tri.iter().map(|t| 0.5 * norm(turn(m, *t))).sum();
+            assert!((area - want).abs() < 1e-2 * want, "{outer}: {area} {want}");
+        }
+    }
+
     /// A placed face's normals turn with it and do not move with it.
     #[test]
     fn placed_normals() {
@@ -1771,8 +1891,13 @@ END-ISO-10303-21;
             [0.0, 0.0, 0.0, 1.0],
         ];
         let mut seen = 0;
-        for (_, mesh) in faces(&sample()) {
+        for (kind, mesh) in faces(&sample()) {
             let Ok(mut m) = mesh else { continue };
+            // Slivers between a row and an edge line's chord may lean on a round one.
+            let least = match kind.as_str() {
+                "Spherical" | "Toroidal" | "DegenerateToroidal" => 0.0,
+                _ => 0.5,
+            };
             m.pos = m.pos.iter().map(|p| apply(&world, *p)).collect();
             m.nor = m.nor.iter().map(|n| apply_dir(&world, *n)).collect();
             for t in &m.tri {
@@ -1784,7 +1909,7 @@ END-ISO-10303-21;
                 for i in t {
                     let at = m.nor[*i as usize];
                     assert!((norm(at) - 1.0).abs() < 1e-9);
-                    assert!(dot(n, at) > 0.5 * norm(n));
+                    assert!(dot(n, at) > least * norm(n));
                 }
             }
         }
