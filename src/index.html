@@ -583,6 +583,17 @@ const M = {
   hiMesh: new THREE.MeshBasicMaterial({ color: HI, transparent: true, opacity: 0.6, side: THREE.DoubleSide }),
 };
 const EDGE_RGB = [0.80, 0.83, 0.88], WIRE_RGB = [0.95, 0.68, 0.33];
+
+// A line's segment is three quads, two of them its round ends. Edges are too thin for
+// those to show, and most of what is drawn, so they do without, which draws a large model
+// some three times faster. What cuts the ends round must go with them: it would eat into
+// the corners.
+const EDGE_SEGMENT = [2, 4, 3, 4, 5, 3];
+M.edges.fragmentShader = swapped(M.edges.fragmentShader, 'if ( len2 > 1.0 ) discard;', '');
+function swapped(shader, from, to) {
+  if (!shader.includes(from)) throw new Error(`the line shader has no "${from}"`);
+  return shader.replaceAll(from, to);
+}
 resize(); // now that M exists, size renderer + line-material resolution
 // Draw order: faces, then the lines on them: edges, highlighted edges (hidden, then
 // in sight), fallback edges, vertices, highlighted vertices — vertex dots stay
@@ -757,6 +768,7 @@ function buildObjects(geom, wire) {
     const geo = new LineSegmentsGeometry();
     geo.setPositions(segs);
     geo.setColors(segColors);
+    geo.setIndex(EDGE_SEGMENT);
     add(new LineSegments2(geo, M.edges), ORDER.edges);
   }
   if (nFall) {
