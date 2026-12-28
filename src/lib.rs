@@ -4,6 +4,7 @@
 //! rendered geometry in binary runs. The HTML/three.js front-end renders both.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde::Serialize;
 use step_io::model;
@@ -183,6 +184,12 @@ const ID: usize = 40;
 /// What a byte of the tree's text takes in the page once it is read, about.
 const READ: usize = 4;
 
+/// The most that faces' triangles kept for a part's next placing may take, in bytes:
+/// more than twice what any real file wants. The rest are made again.
+const KEEP: usize = 1 << 28;
+/// What keeping a face takes besides its triangles, about.
+const ENTRY: usize = 200;
+
 /// Floats and indices gathered before they go to the sink.
 const GEOMETRY_RUN: usize = 1 << 18;
 
@@ -291,7 +298,16 @@ pub fn load_step(source: &Source, sink: &Sink) {
     let (curves, size) = edge_curves(&scene, &mut room);
     let sag = CURVE_SAG * size;
     let lines = edge_lines(curves, sag, &mut room);
-    let mut b = Builder::new(sink, sag, lines, FaceReader::new(&scene, sag), room);
+    let defs: Vec<_> = scene.root_definitions().collect();
+    let repeated = repeated(defs.clone());
+    let mut b = Builder::new(
+        sink,
+        sag,
+        lines,
+        FaceReader::new(&scene, sag),
+        repeated,
+        room,
+    );
     b.json.raw(r#"{"ok":true,"header":"#);
     b.json.value(&header);
     b.json.raw(r#","report":"#);
@@ -305,7 +321,7 @@ pub fn load_step(source: &Source, sink: &Sink) {
     let mut visited = Vec::new();
     let mut emitted = HashSet::new();
     let mut model_nodes = Vec::new();
-    for def in scene.root_definitions() {
+    for def in defs {
         model_nodes.push(i64::from(b.emit_def(
             &def,
             &IDENTITY,
@@ -326,13 +342,15 @@ pub fn load_step(source: &Source, sink: &Sink) {
     for solid in scene.all_solids() {
         if !emitted.contains(&solid.key()) && !b.full() {
             let mut imap = HashMap::new();
-            orphans.push(i64::from(b.solid_node(&solid, &IDENTITY, &mut imap)));
+            orphans.push(i64::from(b.solid_node(&solid, &IDENTITY, false, &mut imap)));
         }
     }
     for sm in scene.all_surface_models() {
         if !emitted.contains(&sm.key()) && !b.full() {
             let mut imap = HashMap::new();
-            orphans.push(i64::from(b.surface_model_node(&sm, &IDENTITY, &mut imap)));
+            orphans.push(i64::from(
+                b.surface_model_node(&sm, &IDENTITY, false, &mut imap),
+            ));
         }
     }
     for set in scene.all_geometric_sets() {
@@ -533,6 +551,60 @@ pub fn load_step(source: &Source, sink: &Sink) {
 
 // ---------- scene walk helpers ----------
 
+/// The definitions placed more than once under `roots`, themselves or by what holds
+/// them. Each is walked twice at most, however often it is placed.
+fn repeated(roots: Vec<ProductDef<'_>>) -> HashSet<EntityKey> {
+    let (mut once, mut again) = (HashSet::new(), HashSet::new());
+    let mut todo = roots;
+    while let Some(def) = todo.pop() {
+        if once.insert(def.key()) || again.insert(def.key()) {
+            todo.extend(def.children());
+        }
+    }
+    again
+}
+
+type Filled = Rc<Result<FaceMesh, &'static str>>;
+
+/// The faces of repeated parts, each filled once in the model's own frame.
+struct Meshes {
+    kept: HashMap<EntityKey, Filled>,
+    /// Bytes that may still be kept.
+    room: usize,
+}
+
+impl Meshes {
+    /// The face's triangles: those kept, or else `fill`'s, which are kept if the face
+    /// comes `again` and they fit.
+    fn get(
+        &mut self,
+        key: EntityKey,
+        again: bool,
+        fill: impl FnOnce() -> Result<FaceMesh, &'static str>,
+    ) -> Filled {
+        if let Some(mesh) = self.kept.get(&key) {
+            return Rc::clone(mesh);
+        }
+        let mut mesh = fill();
+        let bytes = ENTRY
+            + mesh.as_ref().map_or(0, |m| {
+                size_of_val(&m.pos[..]) + size_of_val(&m.nor[..]) + size_of_val(&m.tri[..])
+            });
+        if !again || bytes > self.room {
+            return Rc::new(mesh);
+        }
+        self.room -= bytes;
+        if let Ok(m) = &mut mesh {
+            m.pos.shrink_to_fit();
+            m.nor.shrink_to_fit();
+            m.tri.shrink_to_fit();
+        }
+        let mesh = Rc::new(mesh);
+        self.kept.insert(key, Rc::clone(&mesh));
+        mesh
+    }
+}
+
 struct Builder<'a> {
     next: u32,
     json: Json<'a>,
@@ -551,6 +623,9 @@ struct Builder<'a> {
     /// lines drawn and the faces' boundaries are the same points.
     lines: EdgeLines,
     reader: FaceReader<'a>,
+    /// The definitions placed more than once.
+    repeated: HashSet<EntityKey>,
+    meshes: Meshes,
     /// Faces placed, and how many of them are filled.
     faces: [u32; 2],
     /// Bytes that may still go to the page, or be kept for it.
@@ -565,6 +640,7 @@ impl<'a> Builder<'a> {
         sag: f64,
         lines: EdgeLines,
         reader: FaceReader<'a>,
+        repeated: HashSet<EntityKey>,
         room: usize,
     ) -> Self {
         Builder {
@@ -577,6 +653,11 @@ impl<'a> Builder<'a> {
             sag,
             lines,
             reader,
+            repeated,
+            meshes: Meshes {
+                kept: HashMap::new(),
+                room: KEEP,
+            },
             faces: [0; 2],
             room,
             short: false,
@@ -712,19 +793,22 @@ impl<'a> Builder<'a> {
         if !cyclic && !deep {
             // this definition's own b-rep, baked to `world`
             let mut imap = HashMap::new();
+            let again = self.repeated.contains(&key);
             for solid in def.solids() {
                 if self.full() {
                     break;
                 }
                 emitted.insert(solid.key());
-                children.push(i64::from(self.solid_node(&solid, world, &mut imap)));
+                children.push(i64::from(self.solid_node(&solid, world, again, &mut imap)));
             }
             for sm in def.surface_models() {
                 if self.full() {
                     break;
                 }
                 emitted.insert(sm.key());
-                children.push(i64::from(self.surface_model_node(&sm, world, &mut imap)));
+                children.push(i64::from(
+                    self.surface_model_node(&sm, world, again, &mut imap),
+                ));
             }
             for set in def.geometric_sets() {
                 if self.full() {
@@ -781,6 +865,7 @@ impl<'a> Builder<'a> {
         &mut self,
         solid: &Solid<'_>,
         world: &Mat,
+        again: bool,
         imap: &mut HashMap<EntityKey, u32>,
     ) -> u32 {
         let sid = self.imap_id(imap, solid.key());
@@ -792,7 +877,7 @@ impl<'a> Builder<'a> {
                 break;
             }
             face_count += 1;
-            let (fid, edge_ids) = self.face_node(&face, world, imap);
+            let (fid, edge_ids) = self.face_node(&face, world, again, imap);
             solid_edge_ids.extend(&edge_ids);
             faces.push(i64::from(fid));
         }
@@ -807,7 +892,7 @@ impl<'a> Builder<'a> {
                     break;
                 }
                 face_count += 1;
-                let (fid, edge_ids) = self.face_node(&face, world, imap);
+                let (fid, edge_ids) = self.face_node(&face, world, again, imap);
                 solid_edge_ids.extend(&edge_ids);
                 cavity_faces.push(i64::from(fid));
             }
@@ -843,6 +928,7 @@ impl<'a> Builder<'a> {
         &mut self,
         sm: &SurfaceModel<'_>,
         world: &Mat,
+        again: bool,
         imap: &mut HashMap<EntityKey, u32>,
     ) -> u32 {
         let sid = self.imap_id(imap, sm.key());
@@ -861,7 +947,7 @@ impl<'a> Builder<'a> {
                     break;
                 }
                 face_count += 1;
-                let (fid, ids) = self.face_node(&face, world, imap);
+                let (fid, ids) = self.face_node(&face, world, again, imap);
                 edge_ids.extend(&ids);
                 faces.push(i64::from(fid));
             }
@@ -986,11 +1072,12 @@ impl<'a> Builder<'a> {
 
     /// One face's tree node id plus the ids drawn for it, itself and its edges (for
     /// highlight aggregation). Shared by a solid's outer shell and its void
-    /// cavities.
+    /// cavities. Its triangles are kept if it comes `again`.
     fn face_node(
         &mut self,
         face: &Face<'_>,
         world: &Mat,
+        again: bool,
         imap: &mut HashMap<EntityKey, u32>,
     ) -> (u32, Vec<u32>) {
         let fid = self.imap_id(imap, face.key());
@@ -1049,7 +1136,9 @@ impl<'a> Builder<'a> {
             )));
         }
         self.faces[0] += 1;
-        match self.reader.fill(face, &self.lines) {
+        let fill = || self.reader.fill(face, &self.lines);
+        let mesh = self.meshes.get(face.key(), again, fill);
+        match &*mesh {
             Ok(m) => {
                 self.faces[1] += 1;
                 let vertices = m.pos.iter().zip(&m.nor).flat_map(|(p, n)| {
@@ -2366,5 +2455,225 @@ END-ISO-10303-21;
         let faces = faces(&model);
         assert_eq!(faces.len(), 1);
         assert_eq!(faces[0].1.as_ref().err(), Some(&"gap in the boundary"));
+    }
+
+    /// An assembly: the part `#200` holds `#210` twice, the second time turned about
+    /// z and moved, and `#230` once; `#210` holds `#220`, which has `CONE`'s body and a
+    /// solid with a void. `#230` has a body of its own. Every face is alike.
+    fn assembly() -> String {
+        let mut more = String::from(
+            "#100=APPLICATION_CONTEXT('');\n\
+             #101=PRODUCT_CONTEXT('',#100,'mechanical');\n\
+             #102=PRODUCT_DEFINITION_CONTEXT('part definition',#100,'design');\n\
+             #103=DIRECTION('',(0.,1.,0.));\n\
+             #104=CARTESIAN_POINT('',(10.,20.,30.));\n\
+             #105=AXIS2_PLACEMENT_3D('',#104,#3,#103);\n\
+             #106=SHAPE_REPRESENTATION('',(#5,#105),#35);\n\
+             #107=SHAPE_REPRESENTATION('',(#5),#35);\n\
+             #126=ADVANCED_FACE('',(#24),#25,.T.);\n\
+             #127=OPEN_SHELL('',(#126));\n\
+             #128=SHELL_BASED_SURFACE_MODEL('',(#127));\n\
+             #136=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#5,#128),#35);\n\
+             #140=ADVANCED_FACE('',(#24),#25,.T.);\n\
+             #141=CLOSED_SHELL('',(#140));\n\
+             #142=ADVANCED_FACE('',(#24),#25,.T.);\n\
+             #143=CLOSED_SHELL('',(#142));\n\
+             #144=ORIENTED_CLOSED_SHELL('',*,#143,.F.);\n\
+             #145=BREP_WITH_VOIDS('',#141,(#144));\n",
+        );
+        for (def, rep) in [(200, 106), (210, 107), (220, 36), (230, 136)] {
+            more += &format!(
+                "#{}=PRODUCT('{def}','{def}','',(#101));\n\
+                 #{}=PRODUCT_DEFINITION_FORMATION('','',#{});\n\
+                 #{def}=PRODUCT_DEFINITION('','',#{},#102);\n\
+                 #{}=PRODUCT_DEFINITION_SHAPE('','',#{def});\n\
+                 #{}=SHAPE_DEFINITION_REPRESENTATION(#{},#{rep});\n",
+                def + 1,
+                def + 2,
+                def + 1,
+                def + 2,
+                def + 3,
+                def + 4,
+                def + 3,
+            );
+        }
+        let uses = [(200, 210, 5), (200, 210, 105), (200, 230, 5), (210, 220, 5)];
+        for (i, (of, part, at)) in uses.into_iter().enumerate() {
+            let n = 300 + 10 * i;
+            let rep = |def| match def {
+                200 => 106,
+                210 => 107,
+                220 => 36,
+                _ => 136,
+            };
+            more += &format!(
+                "#{n}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{i}','','',#{of},#{part},$);\n\
+                 #{}=PRODUCT_DEFINITION_SHAPE('','',#{n});\n\
+                 #{}=ITEM_DEFINED_TRANSFORMATION('','',#5,#{at});\n\
+                 #{}=(REPRESENTATION_RELATIONSHIP('','',#{},#{})\
+                 REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{})\
+                 SHAPE_REPRESENTATION_RELATIONSHIP());\n\
+                 #{}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{},#{});\n",
+                n + 1,
+                n + 2,
+                n + 3,
+                rep(part),
+                rep(of),
+                n + 2,
+                n + 4,
+                n + 3,
+                n + 1,
+            );
+        }
+        CONE.replace("(#5,#28)", "(#5,#28,#145)")
+            .replace("ENDSEC;\nEND-ISO", &format!("{more}ENDSEC;\nEND-ISO"))
+    }
+
+    /// A repeated part's faces are filled once, kept, and drawn at every place; a face
+    /// placed once is not kept.
+    #[test]
+    fn repeated_part() {
+        let (model, _) = step_io::read(assembly().as_bytes()).expect("it reads");
+        let scene = model.scene();
+        let mut room = ROOM;
+        let (curves, size) = edge_curves(&scene, &mut room);
+        let sag = CURVE_SAG * size;
+        let lines = edge_lines(curves, sag, &mut room);
+        // Too little is drawn for anything to reach the sink.
+        let sink: Sink = JsValue::NULL.unchecked_into();
+        let roots: Vec<_> = scene.root_definitions().collect();
+        assert_eq!(roots.len(), 1);
+        let repeated = repeated(roots.clone());
+        assert_eq!(repeated.len(), 2);
+        let reader = FaceReader::new(&scene, sag);
+        let mut b = Builder::new(&sink, sag, lines, reader, repeated, room);
+        b.emit_def(
+            &roots[0],
+            &IDENTITY,
+            true,
+            None,
+            &mut Vec::new(),
+            &mut HashSet::new(),
+        );
+        assert_eq!(b.faces, [7, 7]);
+
+        let mut at = 0;
+        let mut drawn = Vec::new();
+        for row in b.geom.rows.chunks(4) {
+            let d = &b.geom.d[at..at + row[2] as usize];
+            at += d.len();
+            if row[1] == FACE {
+                drawn.push(d);
+            }
+        }
+        // Three faces of the part at each place, then the other part's.
+        let (first, moved) = (drawn[0], drawn[3]);
+        let alike = |d: &[&[f32]], like: &[f32]| d.iter().all(|d| *d == like);
+        assert!(alike(&drawn[..3], first) && alike(&drawn[3..6], moved));
+        assert_eq!(drawn[6], first);
+        assert_eq!(first.len(), moved.len());
+        for (p, q) in first.chunks(6).zip(moved.chunks(6)) {
+            let want = [10.0 - p[1], 20.0 + p[0], 30.0 + p[2], -p[4], p[3], p[5]];
+            for (q, want) in q.iter().zip(want) {
+                assert!((q - want).abs() < 1e-5, "{q} {want}");
+            }
+        }
+
+        let part = scene
+            .all_product_definitions()
+            .find(|d| d.product().is_some_and(|p| p.name() == "220"))
+            .expect("the repeated part");
+        let mut want = HashSet::new();
+        for body in part.surface_models() {
+            want.extend(body.shells().flat_map(|(s, _)| s.faces()).map(|f| f.key()));
+        }
+        for solid in part.solids() {
+            want.extend(solid.faces().map(|f| f.key()));
+            want.extend(solid.voids().flat_map(|(s, _)| s.faces()).map(|f| f.key()));
+        }
+        assert_eq!(want.len(), 3);
+        let kept: HashSet<_> = b.meshes.kept.keys().copied().collect();
+        assert_eq!(kept, want);
+    }
+
+    /// Only a face that comes again is kept, while there is room, and then not filled
+    /// a second time.
+    #[test]
+    fn meshes_kept() {
+        let (model, _) = step_io::read(CONE.as_bytes()).expect("it reads");
+        let key = model.scene().all_faces().next().expect("a face").key();
+        let mesh = || FaceMesh {
+            pos: vec![[0.0; 3]; 3],
+            nor: vec![[0.0; 3]; 3],
+            tri: vec![[0, 1, 2]],
+        };
+        let bytes = ENTRY + 3 * 24 + 3 * 24 + 12;
+        for (again, room, fills) in [(true, bytes, 1), (true, bytes - 1, 2), (false, bytes, 2)] {
+            let mut meshes = Meshes {
+                kept: HashMap::new(),
+                room,
+            };
+            let mut n = 0;
+            for _ in 0..2 {
+                let got = meshes.get(key, again, || {
+                    n += 1;
+                    Ok(mesh())
+                });
+                assert_eq!(got.as_ref().as_ref().map(|m| m.tri.len()), Ok(1));
+            }
+            assert_eq!(n, fills, "{again} {room}");
+            assert_eq!(meshes.room, if n == 1 { 0 } else { room });
+        }
+        // Why a face is not filled is kept too.
+        for (room, want) in [(ENTRY, Some(&"no")), (ENTRY - 1, None)] {
+            let mut meshes = Meshes {
+                kept: HashMap::new(),
+                room,
+            };
+            meshes.get(key, true, || Err("no"));
+            let got = meshes.get(key, true, || Ok(mesh()));
+            assert_eq!(got.as_ref().as_ref().err(), want);
+        }
+    }
+
+    /// How many of `n` parts come more than once, where `uses` says which holds which.
+    fn repeats(n: usize, uses: impl IntoIterator<Item = (usize, usize)>) -> usize {
+        let mut more = String::from(
+            "#100=APPLICATION_CONTEXT('');\n#101=PRODUCT_CONTEXT('',#100,'mechanical');\n\
+             #102=PRODUCT_DEFINITION_CONTEXT('part definition',#100,'design');\n\
+             #103=PRODUCT('','','',(#101));\n#104=PRODUCT_DEFINITION_FORMATION('','',#103);\n",
+        );
+        for i in 0..n {
+            more += &format!("#{}=PRODUCT_DEFINITION('','',#104,#102);\n", 1000 + i);
+        }
+        for (i, (of, part)) in uses.into_iter().enumerate() {
+            more += &format!(
+                "#{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{i}','','',#{},#{},$);\n",
+                1000 + n + i,
+                1000 + of,
+                1000 + part,
+            );
+        }
+        let text = CONE.replace("ENDSEC;\nEND-ISO", &format!("{more}ENDSEC;\nEND-ISO"));
+        let (model, _) = step_io::read(text.as_bytes()).expect("it reads");
+        let scene = model.scene();
+        let roots: Vec<_> = scene.root_definitions().collect();
+        assert!(!roots.is_empty());
+        repeated(roots).len()
+    }
+
+    #[test]
+    fn repeated_parts() {
+        // Held by two parts of one, and by two roots.
+        assert_eq!(repeats(4, [(0, 1), (0, 2), (1, 3), (2, 3)]), 1);
+        assert_eq!(repeats(3, [(0, 2), (1, 2)]), 1);
+        assert_eq!(repeats(3, [(0, 1), (0, 2)]), 0);
+        // Parts that hold each other: only an end is asked for.
+        repeats(3, [(0, 1), (1, 2), (2, 1)]);
+        // Neither the stack nor a walk of every place.
+        let n = 30_000;
+        assert_eq!(repeats(n + 1, (0..n).map(|i| (i, i + 1))), 0);
+        let twice = (0..200).flat_map(|i| [(i, i + 1); 2]);
+        assert_eq!(repeats(201, twice), 200);
     }
 }
