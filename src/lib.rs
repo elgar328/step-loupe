@@ -216,9 +216,10 @@ const MESH: u32 = 3;
 /// the surface's normal.
 const FACE: u32 = 4;
 
-/// The most a model may take in the page, in bytes of geometry and tree: more than
-/// twice the largest real one's. A file of a few kilobytes can ask for any amount:
-/// parts that hold parts twice over double with every level.
+/// The most a model may take in the page, in bytes of geometry and tree. Of over a
+/// thousand real files one asks for more, some three times this, and is shown in part;
+/// the next largest takes half. A file of a few kilobytes can ask for any amount: parts
+/// that hold parts twice over double with every level.
 const ROOM: usize = 1 << 30;
 /// The most levels of an assembly.
 const DEEP: usize = 200;
@@ -594,6 +595,9 @@ pub fn load_step(source: &Source, sink: &Sink) {
         .chain(scene.warnings().iter().map(ToString::to_string))
         .collect();
     json.value(&warnings);
+    if b.short {
+        json.raw(r#","short":true"#);
+    }
     json.raw("}");
     json.flush();
 }
@@ -2677,6 +2681,31 @@ END-ISO-10303-21;
         assert_eq!(want.len(), 3);
         let kept: HashSet<_> = b.meshes.kept.keys().copied().collect();
         assert_eq!(kept, want);
+    }
+
+    /// A model that takes more than the room is drawn in part, which is told.
+    #[test]
+    fn cut_short() {
+        let (model, _) = step_io::read(assembly().as_bytes()).expect("it reads");
+        let scene = model.scene();
+        let drawn = |room: usize| {
+            let (curves, size) = edge_curves(&scene, &mut ROOM.clone(), || ());
+            let sag = CURVE_SAG * size;
+            let lines = edge_lines(curves, sag, &mut ROOM.clone(), || ());
+            let sink: Sink = JsValue::NULL.unchecked_into();
+            let roots: Vec<_> = scene.root_definitions().collect();
+            let repeated = repeated(roots.clone());
+            let reader = FaceReader::new(&scene, sag);
+            let progress = Progress::new(1, |_| ());
+            let mut b = Builder::new(&sink, sag, lines, reader, repeated, room, progress);
+            let (visited, emitted) = (&mut Vec::new(), &mut HashSet::new());
+            b.emit_def(&roots[0], &IDENTITY, true, None, visited, emitted);
+            (b.faces[0], b.short, room - b.room)
+        };
+        let (all, short, bytes) = drawn(ROOM);
+        assert_eq!((all, short), (7, false));
+        let (some, short, _) = drawn(bytes / 2);
+        assert!(short && 0 < some && some < all, "{some}");
     }
 
     /// Told at the start, then only as the percent rises, to 100 and no further.

@@ -112,12 +112,16 @@
     .step.now .bar.flow i { width: 100%; animation: glow .9s ease-in-out infinite alternate; }
   }
 
-  /* in the view's corner: how many faces have no inside drawn */
-  #unfilled {
-    position: absolute; left: 12px; bottom: 10px; pointer-events: none;
+  /* in the view's corner: that a part of the model is left out, and how many faces
+     have no inside drawn */
+  #notes {
+    position: absolute; left: 12px; right: 12px; bottom: 10px; pointer-events: none;
     font-size: 11.5px; color: var(--muted);
   }
-  #unfilled[hidden] { display: none; }
+  #cut {
+    width: fit-content; margin-bottom: 4px; padding: 5px 10px; border-radius: 8px;
+    font-size: 13px; color: var(--error); background: #1c2027e6;
+  }
 
   .btn {
     flex: none; font-weight: 600; font-size: 12px; line-height: 1; color: #fff;
@@ -341,7 +345,10 @@
       <div id="welcome">Drop a STEP file here</div>
       <div id="steps" hidden></div>
     </div>
-    <div id="unfilled" hidden></div>
+    <div id="notes">
+      <div id="cut" hidden>Only part of the model is shown: it is too large</div>
+      <div id="unfilled" hidden></div>
+    </div>
     <div id="vm">
       <button type="button" id="vm-btn" title="View settings" aria-label="View settings" aria-expanded="false" aria-controls="vm-panel"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sliders-horizontal"/></svg></button>
       <div id="vm-panel" hidden>
@@ -608,6 +615,7 @@ function clearScene() {
   edgeSegs = new Float32Array(0); vertexPts = new Float32Array(0);
   faceMesh = null; faceCount = [0, 0];
   showFaces();
+  document.getElementById('cut').hidden = true;
   fitCamera(NO_FIT);
 }
 
@@ -1348,6 +1356,7 @@ function show(out, geom, up) {
   lastFit = buildObjects(geom, wire);
   faceCount = out.faces || faceCount;
   showFaces();
+  document.getElementById('cut').hidden = !out.short;
   setUp(up);
   document.getElementById('tree').appendChild(buildTree(linkTree(out)));
   setDrop('none');
