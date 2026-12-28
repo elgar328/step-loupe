@@ -14,6 +14,9 @@ hosted demo refreshed on GitHub Pages.
 
 ### 1. Finalize version
 
+`step-io` in `Cargo.toml` must be a release from crates.io (`step-io = "X.Y"`).
+If it is a git commit, release step-io first and move to that.
+
 Remove the `-dev` suffix from `version` in `Cargo.toml` (`X.Y.Z-dev` → `X.Y.Z`).
 `Cargo.lock` follows on the next cargo command (step 3); commit both.
 

@@ -1391,6 +1391,7 @@ function showReport(r, warnings) {
   // Always show every category (empty ones render as "(0)").
   root.appendChild(subSection('dropped', drops, 1, ([id, why], d) => kvRow('#' + id, why, d)));
   root.appendChild(subSection('normalized', r.norm, 1, ([id, note], d) => kvRow('#' + id, note, d)));
+  root.appendChild(subSection('kept nonstandard', r.nonstandard, 1, ([id, note], d) => kvRow('#' + id, note, d)));
   root.appendChild(subSection('parse warnings', r.parse_warnings, 1, (s, d) => textRow(s, d)));
   root.appendChild(subSection('warnings', warnings, 1, (s, d) => textRow(s, d)));
   el.appendChild(root);

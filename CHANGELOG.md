@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one at hand has come.
 - **Faces** in the view menu: **Shaded**, **See-through**, or **Off** for lines
   alone. The choice is remembered.
+- The report lists what was kept although it breaks the STEP schema.
 
 ### Changed
 

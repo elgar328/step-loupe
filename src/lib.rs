@@ -80,6 +80,8 @@ struct Report {
     n_synth: usize,
     dropped: Vec<(u64, String)>,
     norm: Vec<(u64, String)>,
+    /// Kept as read although it breaks the schema.
+    nonstandard: Vec<(u64, String)>,
     parse_warnings: Vec<String>,
 }
 
@@ -339,6 +341,11 @@ pub fn load_step(source: &Source, sink: &Sink) {
             .collect(),
         norm: rep
             .normalized
+            .iter()
+            .map(|(id, note)| (*id, (*note).to_string()))
+            .collect(),
+        nonstandard: rep
+            .kept_nonstandard
             .iter()
             .map(|(id, note)| (*id, (*note).to_string()))
             .collect(),

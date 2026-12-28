@@ -165,9 +165,8 @@ dependencies = [
 
 [[package]]
 name = "step-io"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91b976cabbc1e24c0330b4abc3d284961e4980fc91654ffc25b56e36e8cbb9b8"
+version = "0.4.1-dev"
+source = "git+https://github.com/elgar328/step-io?rev=4c32c75f02b85a8253f6a21ebb96a91b069d3fff#4c32c75f02b85a8253f6a21ebb96a91b069d3fff"
 dependencies = [
  "logos",
  "memchr",
