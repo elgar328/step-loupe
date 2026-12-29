@@ -547,9 +547,30 @@ function store(key, v) {
 let camera = stored(PROJ_KEY) === 'ortho' ? ortho : persp;
 camera.position.set(1, 1, 1);
 let aspect = 1;
+// The view is drawn only when something in it changed, so a large model at rest costs
+// nothing. Whatever changes the picture calls redraw(); all calls up to the next frame
+// make one drawing.
+let drawing = false;
+function redraw() {
+  if (drawing) return;
+  drawing = true;
+  requestAnimationFrame(() => {
+    drawing = false;
+    light.position.copy(LIGHT_FROM).applyQuaternion(camera.quaternion);
+    renderer.render(scene, camera);
+  });
+}
+renderer.domElement.addEventListener('webglcontextrestored', redraw);
 // Rebuilt by setUp() and setProjection(): OrbitControls fixes its orbit axis from
 // camera.up, and its camera, when it is constructed.
-let controls = new OrbitControls(camera, renderer.domElement);
+let controls = orbit();
+function orbit() {
+  const made = new OrbitControls(camera, renderer.domElement), { update } = made;
+  // Every move ends in update(). The `change` event will not do: it leaves out a zoom
+  // that takes the camera less than a thousandth of a unit, much for a small part in metres.
+  made.update = (...args) => { redraw(); return update.apply(made, args); };
+  return made;
+}
 let root = new THREE.Group();
 scene.add(root);
 // The light comes from over the viewer's left shoulder wherever the view turns, so
@@ -575,14 +596,9 @@ function updateProjection() {
   const y = camera === ortho ? 0 : Math.tan(persp.fov * Math.PI / 360), x = y * aspect;
   const { width, height } = renderer.domElement;
   LOOK.eye.value.set(2 * x / width, 2 * y / height, x, y);
+  redraw();
 }
 window.addEventListener('resize', resize);
-(function loop() {
-  requestAnimationFrame(loop);
-  controls.update();
-  light.position.copy(LIGHT_FROM).applyQuaternion(camera.quaternion);
-  renderer.render(scene, camera);
-})();
 
 // ---- materials ----
 const HI = 0x45c2ff; // highlight
@@ -803,6 +819,7 @@ function showFaces() {
   note.textContent = `${num(all - filled)} of ${num(all)} ${all === 1 ? 'face' : 'faces'} not filled`;
   // With faces at 0, a face without edges has nothing to light up.
   dimRest(hiMeshes.length > 0 || hiObjs.some((o) => o.visible));
+  redraw();
 }
 
 // Kinds of geometry the reader sends; a fallback is a straight segment
@@ -1123,7 +1140,7 @@ const upParam = (new URLSearchParams(location.search).get('up') || '').toLowerCa
 function newControls() {
   const target = controls.target.clone();
   controls.dispose();
-  controls = new OrbitControls(camera, renderer.domElement);
+  controls = orbit();
   controls.target.copy(target);
   controls.update();
 }
@@ -1356,6 +1373,7 @@ function clearHighlight() {
   }
   for (const m of hiMeshes) m.material = M.mesh;
   hiNode = null; hiPlace = null; hiObjs = []; hiMeshes = [];
+  redraw();
 }
 
 // ---- tree build (native <details>/<summary>) ----
