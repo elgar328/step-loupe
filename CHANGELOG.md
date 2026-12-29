@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Up axis** in the view menu offers X as well, and **Reverse** turns the axis
   round, for a file that opens upside down or on its side. `?up=` takes all six:
   `x`, `y`, `z`, `-x`, `-y`, `-z`.
+- The sidebar's edge can be dragged to make it wider or narrower. The width is
+  remembered.
+- A name the tree cuts short shows whole on hover, and always in the details.
 
 ### Changed
 

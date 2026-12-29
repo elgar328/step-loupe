@@ -46,11 +46,20 @@
   }
   button { font: inherit; }
   #app { display: flex; height: 100vh; height: 100dvh; }
+  /* As wide as it was dragged to, within limits that leave the view menu its room. */
   #side {
-    width: 320px; min-width: 240px; max-width: 60vw;
-    display: flex; flex-direction: column;
+    width: var(--side, 320px); min-width: 240px; max-width: min(60vw, 100vw - 360px);
+    position: relative; display: flex; flex-direction: column;
     background: var(--panel); border-right: 1px solid var(--line);
   }
+  /* what is dragged: a strip over the border, most of it on the view's side, clear of
+     the tree's scrollbar */
+  #side-edge {
+    position: absolute; top: 0; bottom: 0; right: -7px; width: 9px; z-index: 1;
+    cursor: col-resize; touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #side-edge::before { content: ''; position: absolute; inset: 0 auto 0 1px; width: 2px; }
+  #side-edge:active::before { background: var(--accent); }
   #side-scroll { flex: 1 1 auto; overflow: auto; padding: 8px 8px 12px; }
   /* pinned detail (inspector) pane at the bottom of the sidebar */
   #detail {
@@ -207,6 +216,7 @@
   .vm-about .ver { margin-left: 6px; color: var(--faint); font-size: 11.5px; }
   .vm-about a { color: var(--muted); font-size: 12px; text-decoration: none; padding: 4px 6px; margin-right: -6px; border-radius: 6px; }
   @media (hover: hover) {
+    #side-edge:hover::before { background: var(--accent); }
     #vm-btn:hover { color: #fff; background: var(--float-hi); }
     .seg button:not([aria-pressed="true"]):hover { color: #fff; }
     .vm-act:not(:disabled):hover, .vm-about a:hover { color: #fff; background: var(--menu-hover); }
@@ -295,9 +305,12 @@
 
   /* ---- detail (inspector) pane ---- */
   .detail-title {
-    display: flex; align-items: center; gap: 6px; margin-bottom: 4px;
+    display: flex; align-items: baseline; gap: 6px; margin-bottom: 4px;
     font-size: var(--fs-row); font-weight: 600;
   }
+  /* the whole name, which the tree may cut */
+  .detail-title .label { white-space: normal; overflow-wrap: anywhere; }
+  .detail-title .kind, .detail-title .idtag { flex: none; }
   .detail-title .kind { font-weight: 400; color: var(--muted); font-size: var(--fs-id); }
   .detail-title .idtag { margin-left: auto; }
   .detail-empty { color: var(--faint); font-size: var(--fs-meta); font-style: italic; padding: 4px 0; }
@@ -314,6 +327,7 @@
     #view { order: -1; flex: none; height: 50dvh; }   /* 3D on top, ~half the screen */
     #vm-panel { max-height: calc(50dvh - 72px); }
     #side { width: 100%; min-width: 0; max-width: none; flex: 1 1 auto; min-height: 0; border-right: 0; }
+    #side-edge { display: none; }
     #side-scroll { min-height: 0; overscroll-behavior: contain; } /* scroll in-panel, no page bleed */
     #detail { max-height: 40%; }                        /* inspector share of the bottom half */
   }
@@ -321,6 +335,7 @@
      chevrons that stays inside its row */
   @media (pointer: coarse) {
     .row { padding: 5px 6px; }
+    #side-edge { right: -19px; width: 21px; }
     #vm-btn { width: 44px; height: 44px; }
     #vm-btn svg { width: 26px; height: 26px; }
     #vm-panel { font-size: 14px; }
@@ -376,7 +391,15 @@
       <div id="tree"></div>
     </div>
     <div id="detail"><div class="detail-empty">Select an item to see details</div></div>
+    <div id="side-edge" role="separator" aria-orientation="vertical"></div>
   </div>
+  <script>
+    // The width kept from last time (SIDE_KEY), set here so the page never shows another.
+    try {
+      const w = Number(localStorage.getItem('step-loupe-side'));
+      if (w > 0 && isFinite(w)) document.getElementById('side').style.setProperty('--side', `${w}px`);
+    } catch (_) {}
+  </script>
   <div id="view">
     <div id="drop">
       <div id="welcome">Drop a STEP file here</div>
@@ -619,6 +642,28 @@ function updateProjection() {
   redraw();
 }
 window.addEventListener('resize', resize);
+
+// ---- the sidebar's width, dragged by its edge ----
+const SIDE_KEY = 'step-loupe-side'; // read by the script beside #side
+{
+  const side = document.getElementById('side'), edge = document.getElementById('side-edge');
+  let grip = 0, moved = false; // from the pointer to the edge
+  edge.addEventListener('pointerdown', (e) => {
+    if (e.button || !e.isPrimary) return;
+    grip = side.offsetWidth - e.clientX;
+    moved = false;
+    edge.setPointerCapture(e.pointerId);
+  });
+  edge.addEventListener('pointermove', (e) => {
+    if (!edge.hasPointerCapture(e.pointerId)) return;
+    moved = true;
+    side.style.setProperty('--side', `${Math.max(1, e.clientX + grip)}px`); // the style sheet has the limits
+    resize();
+  });
+  edge.addEventListener('lostpointercapture', () => {
+    if (moved) store(SIDE_KEY, side.offsetWidth);
+  });
+}
 
 // ---- materials ----
 const HI = 0x45c2ff; // highlight
@@ -1567,6 +1612,11 @@ function buildTree(roots) {
 document.getElementById('tree').addEventListener('mouseleave', unhover);
 document.getElementById('side-scroll').addEventListener('click', (e) => {
   if (!e.target.closest('.row')) deselect();
+});
+// A name cut short shows whole on hover.
+document.getElementById('side-scroll').addEventListener('mouseover', (e) => {
+  const row = e.target.closest('.row'), label = row && row.querySelector('.label');
+  if (label) row.title = label.scrollWidth > label.clientWidth ? label.textContent : '';
 });
 
 // ---- report / header panels (same native primitives, read-only) ----
