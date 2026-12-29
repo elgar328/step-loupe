@@ -24,8 +24,9 @@ Try it on a sample file (NIST CTC 05, public domain):
 - **Open a file:** drop it onto the page, or use the **Open STEP file** button.
 - **Open from a URL:** add `?file=<url>` to the address (the file's host must
   allow CORS).
-- **View menu:** the settings button at the view's top right switches to Z
-  up (or add `&up=z` to a `?file=` address), to an orthographic view, sets
+- **View menu:** the settings button at the view's top right picks the axis
+  that is up, either way round (or add `&up=z`, `&up=-y` and so on to a `?file=`
+  address), switches to an orthographic view, sets
   how opaque the faces are, from solid to lines alone, or fits the model back
   into the view. Solid faces take the colours the file gives them; see-through
   ones are grey. A face shows its edges only where its boundary or surface is faulty or

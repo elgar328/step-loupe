@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Wireframe curves, such as those of dimensions, have a thin dark rim over solid
   faces, so they stay legible on parts of any colour.
 - The report lists what was kept although it breaks the STEP schema.
+- **Up axis** in the view menu offers X as well, and **Reverse** turns the axis
+  round, for a file that opens upside down or on its side. `?up=` takes all six:
+  `x`, `y`, `z`, `-x`, `-y`, `-z`.
 
 ### Changed
 

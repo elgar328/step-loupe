@@ -164,6 +164,10 @@
     font-size: 11.5px; font-weight: 500; color: var(--muted); background: none; border: 0;
     border-radius: 6px; padding: 4px 9px; cursor: pointer;
   }
+  .segs { flex: none; display: flex; gap: 6px; }
+  #seg-up button { min-width: 34px; } /* the same with a minus sign or without */
+  #up-rev { display: inline-flex; align-items: center; gap: 5px; }
+  #up-rev svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .seg button[aria-pressed="true"] { color: #fff; background: var(--chip); box-shadow: 0 1px 2px #0006; }
   /* A slider with a dot at each of its five stops. The thumb's middle goes from half a
      thumb inside one end to half a thumb inside the other, and the dots with it. */
@@ -342,6 +346,7 @@
 <symbol id="i-flag" viewBox="0 0 24 24"><path d="M4 22V4a1 1 0 0 1 .4-.8A6 6 0 0 1 8 2c3 0 5 2 7.333 2q2 0 3.067-.8A1 1 0 0 1 20 4v10a1 1 0 0 1-.4.8A6 6 0 0 1 16 16c-3 0-5-2-8-2a6 6 0 0 0-4 1.528"/></symbol>
 <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/></symbol>
 <symbol id="i-sliders-horizontal" viewBox="0 0 24 24"><path d="M10 5H3"/><path d="M12 19H3"/><path d="M14 3v4"/><path d="M16 17v4"/><path d="M21 12h-9"/><path d="M21 19h-5"/><path d="M21 5h-7"/><path d="M8 10v4"/><path d="M8 12H3"/></symbol>
+<symbol id="i-turn-over" viewBox="0 0 24 24"><path d="M5 18v-7a6 6 0 0 1 12 0v7"/><path d="m13 14 4 4 4-4"/></symbol><!-- drawn for this page -->
 <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></symbol>
 </svg>
 <div id="app">
@@ -372,7 +377,10 @@
       <button type="button" id="vm-btn" title="View settings" aria-label="View settings" aria-expanded="false" aria-controls="vm-panel"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sliders-horizontal"/></svg></button>
       <div id="vm-panel" hidden>
         <div class="vm-row">Up axis
-          <div class="seg" id="seg-up"><button type="button" data-v="y" aria-pressed="true">Y</button><button type="button" data-v="z" aria-pressed="false">Z</button></div>
+          <div class="segs">
+            <div class="seg" id="seg-up"><button type="button" data-v="x" aria-pressed="false">X</button><button type="button" data-v="y" aria-pressed="true">Y</button><button type="button" data-v="z" aria-pressed="false">Z</button></div>
+            <div class="seg"><button type="button" id="up-rev" title="Turn the model upside down" aria-pressed="false"><svg aria-hidden="true"><use href="#i-turn-over"/></svg>Reverse</button></div>
+          </div>
         </div>
         <div class="vm-row">Projection
           <div class="seg" id="seg-proj"><button type="button" data-v="persp" aria-pressed="true">Perspective</button><button type="button" data-v="ortho" aria-pressed="false">Orthographic</button></div>
@@ -1126,16 +1134,23 @@ function reach(dirs) {
 // STEP carries no "up": Y-up CADs (SolidWorks, Inventor, Creo) and Z-up ones (CATIA,
 // NX, Onshape, FreeCAD) write the same kind of file. Each load starts at what its source
 // says — ?up= for a file named in the address, Y for one opened or dropped here — and is
-// not remembered, since the next file may come from the other kind of CAD. The default
-// view looks from the same height either way; only which axis is up changes.
+// not remembered, since the next file may come from the other kind of CAD. A few files
+// stand on their head or lie on their side, so any axis can be up, either way round. The
+// default view looks from the same height at each, and at the same front: +Z, or with Z
+// up or down -Y.
 const UP = {
   y: { up: new THREE.Vector3(0, 1, 0), forward: new THREE.Vector3(1, 0.8, 1) },
+  '-y': { up: new THREE.Vector3(0, -1, 0), forward: new THREE.Vector3(-1, -0.8, 1) },
   z: { up: new THREE.Vector3(0, 0, 1), forward: new THREE.Vector3(1, -1, 0.8) },
+  '-z': { up: new THREE.Vector3(0, 0, -1), forward: new THREE.Vector3(-1, -1, -0.8) },
+  x: { up: new THREE.Vector3(1, 0, 0), forward: new THREE.Vector3(0.8, -1, 1) },
+  '-x': { up: new THREE.Vector3(-1, 0, 0), forward: new THREE.Vector3(-0.8, 1, 1) },
 };
 let upAxis = 'y';
 const NO_FIT = new THREE.Box3();
 let lastFit = NO_FIT; // the box round all that is drawn
-const upParam = (new URLSearchParams(location.search).get('up') || '').toLowerCase() === 'z' ? 'z' : 'y';
+const upAsked = (new URLSearchParams(location.search).get('up') || '').toLowerCase();
+const upParam = Object.keys(UP).includes(upAsked) ? upAsked : 'y';
 
 function newControls() {
   const target = controls.target.clone();
@@ -1149,7 +1164,10 @@ function setUp(axis) {
   persp.up.copy(UP[axis].up); ortho.up.copy(UP[axis].up);
   newControls();
   fitCamera(lastFit);
-  pressSeg('seg-up', axis);
+  const reversed = axis.startsWith('-');
+  pressSeg('seg-up', axis.at(-1));
+  for (const b of document.getElementById('seg-up').children) b.textContent = (reversed ? '\u2212' : '') + b.dataset.v.toUpperCase();
+  document.getElementById('up-rev').setAttribute('aria-pressed', String(reversed));
 }
 // Switch projection where the view stands: the target, the direction, and the
 // height seen at the target stay as they were.
@@ -1199,7 +1217,8 @@ function openMenu(on) {
 }
 document.getElementById('vm-btn').addEventListener('click', () =>
   openMenu(document.getElementById('vm-panel').hidden));
-for (const b of document.getElementById('seg-up').children) b.addEventListener('click', () => setUp(b.dataset.v));
+for (const b of document.getElementById('seg-up').children) b.addEventListener('click', () => setUp((upAxis.startsWith('-') ? '-' : '') + b.dataset.v));
+document.getElementById('up-rev').addEventListener('click', () => setUp(upAxis.startsWith('-') ? upAxis.at(-1) : `-${upAxis}`));
 for (const b of document.getElementById('seg-proj').children) b.addEventListener('click', () => setProjection(b.dataset.v));
 document.getElementById('opacity').addEventListener('input', (e) => setOpacity(Number(e.target.value)));
 document.getElementById('vm-fit').addEventListener('click', () => { openMenu(false); fitCamera(lastFit); });
