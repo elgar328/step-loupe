@@ -565,7 +565,7 @@ function resize() {
   updateProjection();
   // Line widths are in CSS pixels, the same at any device pixel ratio.
   // A placed material shares the values of the one it is made from.
-  for (const m of [M.edges, M.hiBack, M.hiLine, M.fallback]) m.resolution.set(w, h);
+  for (const m of [M.rim, M.edges, M.hiBack, M.hiLine, M.fallback]) m.resolution.set(w, h);
 }
 function updateProjection() {
   persp.aspect = aspect; persp.updateProjectionMatrix();
@@ -597,6 +597,9 @@ const M = {
   // depth, always wins; vertices and highlights keep their true depth.
   // Each segment has a tint (lineTint below).
   edges: new LineMaterial({ color: 0xffffff, vertexColors: true, linewidth: 1.2, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
+  // A thin dark rim behind wireframe curves, which keeps them apart from a face of their
+  // own colour. It hides nothing, so lettering drawn closely does not cover itself.
+  rim: new LineMaterial({ color: 0x14161b, linewidth: 2, depthWrite: false, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2 }),
   // The selected edges where a face hides them: drawn dark through everything, then
   // covered by hiLine where they are in sight.
   hiBack: new LineMaterial({ color: 0x2a6f94, linewidth: 1.7, depthTest: false, depthWrite: false }),
@@ -696,7 +699,7 @@ function swapped(shader, from, to) {
 // An end's fourth value is its dash distance, or for an edge its tint.
 const PLACED = new Map();
 const cornersOf = (material) => (material === M.edges ? EDGE_SEGMENT : SEGMENT);
-for (const k of ['edges', 'hiBack', 'hiLine', 'fallback']) {
+for (const k of ['rim', 'edges', 'hiBack', 'hiLine', 'fallback']) {
   const m = M[k].clone();
   // Values set on the one hold for the other.
   m.uniforms = { ...M[k].uniforms, segments: { value: null } };
@@ -727,10 +730,10 @@ for (const k of ['edges', 'hiBack', 'hiLine', 'fallback']) {
   PLACED.set(M[k], m);
 }
 resize(); // now that M exists, size renderer + line-material resolution
-// Draw order: faces, then the lines on them: edges, highlighted edges (hidden, then
+// Draw order: faces, then the lines on them: rims, edges, highlighted edges (hidden, then
 // in sight), fallback edges, vertices, highlighted vertices — vertex dots stay
 // visible on highlighted edges.
-const ORDER = { face: -2, hiFace: -1, edges: 0, hiBack: 0.5, hiLine: 1, fallback: 2, pt: 3, hiPt: 4 };
+const ORDER = { face: -2, hiFace: -1, rim: -0.5, edges: 0, hiBack: 0.5, hiLine: 1, fallback: 2, pt: 3, hiPt: 4 };
 
 // ---- state ----
 let HLMAP = {};         // node id -> extra render ids to highlight (features/PMI)
@@ -790,7 +793,10 @@ function showFaces() {
   }
   M.hiPt.depthTest = M.hiPt.depthWrite = !on;
   LOOK.solid.value = on && !clear ? 1 : 0;
-  for (const b of bodies) if (b.mesh) b.mesh.visible = on;
+  for (const b of bodies) {
+    if (b.mesh) b.mesh.visible = on;
+    if (b.rim) b.rim.visible = on && !clear;
+  }
   for (const o of hiObjs) if ([M.hiFace, M.hiBack, PLACED.get(M.hiBack)].includes(o.material)) o.visible = on;
   const [all, filled] = faceCount, note = document.getElementById('unfilled');
   note.hidden = !on || filled === all;
@@ -885,13 +891,18 @@ function atPlaces(obj, matrices) {
 // A placed body's lines: `n` segments of `ends`, eight numbers each, whose length is what
 // segmentArray gives.
 function placedLines(ends, n, material, matrices) {
-  const geo = new THREE.BufferGeometry();
-  geo.setDrawRange(0, n * cornersOf(material).length);
   const w = textureWidth(n), texture = new THREE.DataTexture(ends, w, ends.length / 4 / w, THREE.RGBAFormat, THREE.FloatType);
   texture.needsUpdate = true;
+  const obj = linesFrom(texture, 0, n, material, matrices);
+  obj.userData.texture = texture;
+  return obj;
+}
+// The `n` segments from `start` on of those in `texture`.
+function linesFrom(texture, start, n, material, matrices) {
+  const geo = new THREE.BufferGeometry(), corners = cornersOf(material).length;
+  geo.setDrawRange(start * corners, n * corners);
   const m = PLACED.get(material);
   const obj = atPlaces(new THREE.Mesh(geo, m), matrices);
-  obj.userData.texture = texture;
   obj.onBeforeRender = () => { m.uniforms.segments.value = texture; m.uniformsNeedUpdate = true; };
   return obj;
 }
@@ -900,10 +911,9 @@ const segmentArray = (n) => { const w = textureWidth(n); return new Float32Array
 
 function dispose(o) {
   o.geometry?.dispose();
-  if (o.userData.texture) {
-    o.userData.texture.dispose();
-    o.material.uniforms.segments.value = null; // the last one drawn would stay in memory
-  }
+  o.userData.texture?.dispose();
+  const { segments } = o.material?.uniforms || {};
+  if (segments) segments.value = null; // the last one drawn would stay in memory
   if (o.isInstancedMesh) o.dispatchEvent({ type: 'dispose' });
 }
 
@@ -913,12 +923,14 @@ function dispose(o) {
 function buildObjects(geom, wire, tints) {
   const segCount = d => Math.max(0, d.length / 3 - 1);
   const counts = [];
-  const countOf = (b) => counts[b] ||= { seg: 0, fall: 0, pt: 0, vert: 0, tri: 0, place: 0 };
+  const countOf = (b) => counts[b] ||= { seg: 0, wire: 0, fall: 0, pt: 0, vert: 0, tri: 0, place: 0 };
   countOf(0);
   eachGeom(geom, (id, kind, d, tri, b) => {
     const n = countOf(b);
-    if (kind === KIND.line) n.seg += segCount(d);
-    else if (kind === KIND.fallback) n.fall += segCount(d);
+    if (kind === KIND.line) {
+      n.seg += segCount(d);
+      if (wire.has(id)) n.wire += segCount(d);
+    } else if (kind === KIND.fallback) n.fall += segCount(d);
     else if (kind === KIND.point) n.pt++;
     else if (kind === KIND.face) { n.vert += d.length / 6; n.tri += tri.length / 3; }
     else if (kind === KIND.place) countOf(tri[0]).place++;
@@ -931,19 +943,21 @@ function buildObjects(geom, wire, tints) {
     // Normals as signed bytes, and the tint in a fourth.
     pts: new Float32Array(n.pt * 3), pos: new Float32Array(n.vert * 3), nor: new Int8Array(n.vert * 4), tri: new Uint32Array(n.tri * 3),
     matrices: b ? new Float32Array(n.place * 16) : new THREE.Matrix4().toArray(new Float32Array(16)),
-    s: 0, f: 0, p: 0, v: 0, t: 0, at: 0, mesh: null, points: [],
+    // Wireframe curves come after the edges, so that their rims can be drawn alone.
+    s: 0, w: n.seg - n.wire, f: 0, p: 0, v: 0, t: 0, at: 0, mesh: null, rim: null, points: [],
   }));
   eachGeom(geom, (id, kind, d, tri, k) => {
     const b = bodies[k];
     if (kind === KIND.line) {
-      const n = segCount(d), w = b.wide, tint = wire.has(id) ? WIRE : tints[id] || 0;
+      const n = segCount(d), w = b.wide, next = wire.has(id) ? 'w' : 's', start = b[next];
+      const tint = next === 'w' ? WIRE : tints[id] || 0;
       for (let i = 0; i < n; i++) {
-        const o = (b.s + i) * w;
+        const o = (start + i) * w;
         for (let c = 0; c < 3; c++) { b.segs[o + c] = d[i * 3 + c]; b.segs[o + w / 2 + c] = d[i * 3 + 3 + c]; }
-        if (k) b.segs[o + 3] = tint; else b.tints[b.s + i] = tint;
+        if (k) b.segs[o + 3] = tint; else b.tints[start + i] = tint;
       }
-      ranges.set(id, { type: 'line', body: k, start: b.s, count: n });
-      b.s += n;
+      ranges.set(id, { type: 'line', body: k, start, count: n });
+      b[next] += n;
     } else if (kind === KIND.fallback) {
       const n = segCount(d), w = b.wide;
       // Dash distances restart at each edge, as LineSegments2.computeLineDistances
@@ -1004,14 +1018,28 @@ function buildObjects(geom, wire, tints) {
       add(k ? atPlaces(b.mesh, b.matrices) : b.mesh, ORDER.face);
     }
     if (b.n.seg) {
-      if (k) add(placedLines(b.segs, b.n.seg, M.edges, b.matrices), ORDER.edges);
-      else {
+      const edges = b.n.seg - b.n.wire;
+      if (k) {
+        const lines = placedLines(b.segs, b.n.seg, M.edges, b.matrices);
+        add(lines, ORDER.edges);
+        if (b.n.wire) b.rim = linesFrom(lines.userData.texture, edges, b.n.wire, M.rim, b.matrices);
+      } else {
         const geo = new LineSegmentsGeometry();
         geo.setPositions(b.segs);
         geo.setAttribute('segmentTint', new THREE.InstancedBufferAttribute(b.tints, 1));
         geo.setIndex(EDGE_SEGMENT);
         add(new LineSegments2(geo, M.edges), ORDER.edges);
+        if (b.n.wire) {
+          // The same buffer, from the first wireframe curve on.
+          const rim = new LineSegmentsGeometry(), { data } = geo.getAttribute('instanceStart');
+          rim.setAttribute('instanceStart', new THREE.InterleavedBufferAttribute(data, 3, edges * 6));
+          rim.setAttribute('instanceEnd', new THREE.InterleavedBufferAttribute(data, 3, edges * 6 + 3));
+          rim.instanceCount = b.n.wire;
+          rim.boundingSphere = geo.boundingSphere;
+          b.rim = new LineSegments2(rim, M.rim);
+        }
       }
+      if (b.rim) add(b.rim, ORDER.rim);
     }
     if (b.n.fall) {
       if (k) add(placedLines(b.fall, b.n.fall, M.fallback, b.matrices), ORDER.fallback);

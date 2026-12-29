@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Solid faces show the colours the file gives its parts and faces, with edges
   lighter or darker than the face they bound, under light with highlights.
   See-through faces stay grey.
+- Wireframe curves, such as those of dimensions, have a thin dark rim over solid
+  faces, so they stay legible on parts of any colour.
 - The report lists what was kept although it breaks the STEP schema.
 
 ### Changed
