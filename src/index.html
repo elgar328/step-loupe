@@ -593,23 +593,25 @@ let aspect = 1;
 // The view is drawn only when something in it changed, so a large model at rest costs
 // nothing. Whatever changes the picture calls redraw(); all calls up to the next frame
 // make one drawing. While the view itself moves (`moving`), a large model is drawn in its
-// coarse form, and as it is once the view has rested for SETTLE ms.
+// coarse form, and as it is once the view has rested for SETTLE ms. It does not count as
+// rest while the view is held: a whole frame would stand in the way of the next move.
 const SETTLE = 200;
-let drawing = false, coarse = false, settling = 0;
+let drawing = false, coarse = false, settling = 0, held = false, rough = false;
+function settle() {
+  clearTimeout(settling);
+  if (rough && !held) settling = setTimeout(() => redraw(), SETTLE);
+}
 function redraw(moving = false) {
   coarse ||= moving;
   if (drawing) return;
   drawing = true;
   requestAnimationFrame(() => {
-    const rough = coarse && showCoarse();
+    rough = coarse && showCoarse();
     drawing = coarse = false;
-    clearTimeout(settling);
     light.position.copy(LIGHT_FROM).applyQuaternion(camera.quaternion);
     renderer.render(scene, camera);
-    if (rough) {
-      showWhole();
-      settling = setTimeout(() => redraw(), SETTLE);
-    }
+    if (rough) showWhole();
+    settle();
   });
 }
 renderer.domElement.addEventListener('webglcontextrestored', () => redraw());
@@ -621,6 +623,9 @@ function orbit() {
   // Every move ends in update(). The `change` event will not do: it leaves out a zoom
   // that takes the camera less than a thousandth of a unit, much for a small part in metres.
   made.update = (...args) => { redraw(true); return update.apply(made, args); };
+  made.addEventListener('start', () => { held = true; });
+  made.addEventListener('end', () => { held = false; settle(); });
+  held = false;
   return made;
 }
 let root = new THREE.Group();
@@ -692,6 +697,8 @@ const M = {
   // is enough for both sides, as the shading does not depend on their order.
   face: new THREE.MeshLambertMaterial({ color: FACE, side: THREE.DoubleSide, forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: 3, polygonOffsetUnits: 3 }),
   hiFace: new THREE.MeshLambertMaterial({ color: HI_FACE, side: THREE.DoubleSide, forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2 }),
+  // Of what is lit whole, in place of its faces and hiFace over them.
+  hiOnly: new THREE.MeshLambertMaterial({ color: HI_FACE, side: THREE.DoubleSide, forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2 }),
   // Pushed back a little so a highlighted copy drawn over an edge, at the same
   // depth, always wins; vertices and highlights keep their true depth.
   // Each segment has a tint (lineTint below).
@@ -736,7 +743,7 @@ for (const [from, to] of [
 // Solid faces are lit in the camera's axes: a key light from LIGHT_FROM, a weak one from
 // the other side, sky above and ground below, and a soft highlight. See-through ones keep
 // the plain light.
-for (const m of [M.face, M.hiFace]) {
+for (const m of [M.face, M.hiFace, M.hiOnly]) {
   m.defines = m === M.face ? { TINTED: '' } : {};
   m.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, LOOK);
@@ -780,12 +787,13 @@ for (const m of [M.face, M.hiFace]) {
   };
 }
 
-// A line's segment is three quads, two of them its round ends. Edges are too thin for
-// those to show, and most of what is drawn, so they do without, which draws a large model
-// some three times faster. What cuts the ends round must go with them: it would eat into
-// the corners.
+// A line's segment is three quads, two of them its round ends. Edges, selected or not, are
+// too thin for those to show, and most of what is drawn, so they do without, which draws a
+// large model some three times faster. What cuts the ends round must go with them: it would
+// eat into the corners.
 const SEGMENT = [0, 2, 1, 2, 3, 1, 2, 4, 3, 4, 5, 3, 4, 6, 5, 6, 7, 5], EDGE_SEGMENT = SEGMENT.slice(6, 12);
-M.edges.fragmentShader = swapped(M.edges.fragmentShader, 'if ( len2 > 1.0 ) discard;', '');
+const PLAIN = [M.edges, M.hiBack, M.hiLine];
+for (const m of PLAIN) m.fragmentShader = swapped(m.fragmentShader, 'if ( len2 > 1.0 ) discard;', '');
 function swapped(shader, from, to) {
   if (!shader.includes(from)) throw new Error(`the shader has no "${from}"`);
   return shader.replaceAll(from, to);
@@ -797,7 +805,7 @@ function swapped(shader, from, to) {
 // vertex finds its segment, and its corner of it, by its number.
 // An end's fourth value is its dash distance, or for an edge its tint.
 const PLACED = new Map();
-const cornersOf = (material) => (material === M.edges ? EDGE_SEGMENT : SEGMENT);
+const cornersOf = (material) => (PLAIN.includes(material) ? EDGE_SEGMENT : SEGMENT);
 for (const k of ['rim', 'edges', 'hiBack', 'hiLine', 'fallback']) {
   const m = M[k].clone();
   // Values set on the one hold for the other.
@@ -832,7 +840,7 @@ resize(); // now that M exists, size renderer + line-material resolution
 // Draw order: faces, then the lines on them: rims, edges, highlighted edges (hidden, then
 // in sight), fallback edges, vertices, highlighted vertices — vertex dots stay
 // visible on highlighted edges.
-const ORDER = { face: -2, hiFace: -1, rim: -0.5, edges: 0, hiBack: 0.5, hiLine: 1, fallback: 2, pt: 3, hiPt: 4 };
+const ORDER = { face: -2, hiFace: -1, hiOnly: -1, rim: -0.5, edges: 0, hiBack: 0.5, hiLine: 1, fallback: 2, pt: 3, hiPt: 4 };
 
 // ---- state ----
 let HLMAP = {};         // node id -> extra render ids to highlight (features/PMI)
@@ -860,8 +868,10 @@ function storedStop() {
   const at = OPACITY.findIndex(([o]) => o === ({ off: 0, clear: 0.28 }[v] ?? parseFloat(v))); // words: from before the slider
   return Math.max(at, 0);
 }
-// The highlight: copies of the selected edges/vertices/faces drawn over the base,
-// and the meshes switched to the highlight material.
+// The highlight: the selected edges/vertices/faces drawn over the base, from its own
+// buffers where they lie in one run and from copies elsewhere, and the meshes switched to
+// the highlight material. A body knows which of its places are lit whole (`lit`, a 1 for
+// each), and the first one what is lit in it (`runs`).
 let hiNode = null, hiPlace = null, hiObjs = [], hiMeshes = [];
 
 function clearScene() {
@@ -884,25 +894,55 @@ function showFaces() {
   const on = opacity > 0, clear = on && opacity < 1;
   M.face.opacity = clear ? opacity : 1;
   M.hiFace.opacity = clear ? hiOpacity : 1;
-  for (const m of [M.face, M.hiFace]) m.depthWrite = !clear;
+  // The two of them blended.
+  M.hiOnly.opacity = 1 - (1 - M.face.opacity) * (1 - M.hiFace.opacity);
+  const upper = M.hiFace.opacity / M.hiOnly.opacity, [over, under] = [HI_FACE, FACE].map((c) => new THREE.Color(c).getRGB({}, THREE.SRGBColorSpace));
+  M.hiOnly.color.setRGB(...['r', 'g', 'b'].map((c) => over[c] * upper + under[c] * DIM_SRGB * (1 - upper)), THREE.SRGBColorSpace);
+  for (const m of [M.face, M.hiFace, M.hiOnly]) m.depthWrite = !clear;
   // three.js draws see-through things after all solid ones, whatever their order.
   // Over see-through faces, the highlight has to count as one of them.
-  for (const m of [M.face, M.hiFace, M.hiBack, M.hiLine, M.hiPt, PLACED.get(M.hiBack), PLACED.get(M.hiLine)]) {
+  for (const m of [M.face, M.hiFace, M.hiOnly, M.hiLine, M.hiPt, PLACED.get(M.hiLine)]) {
     if (m.transparent !== clear) { m.transparent = clear; m.needsUpdate = true; }
   }
   M.hiPt.depthTest = M.hiPt.depthWrite = !on;
   LOOK.solid.value = on && !clear ? 1 : 0;
-  for (const b of bodies) {
-    if (b.mesh) b.mesh.visible = on;
-    if (b.rim) b.rim.visible = on && !clear;
-  }
-  for (const o of hiObjs) if ([M.hiFace, M.hiBack, PLACED.get(M.hiBack)].includes(o.material)) o.visible = on;
+  for (const b of bodies) if (b.rim) b.rim.visible = on && !clear;
+  showBase();
+  for (const o of hiObjs) o.visible = shows(o);
   const [all, filled] = faceCount, note = document.getElementById('unfilled');
   note.hidden = !on || filled === all;
   note.textContent = `${num(all - filled)} of ${num(all)} ${all === 1 ? 'face' : 'faces'} not filled`;
   // With faces at 0, a face without edges has nothing to light up.
   dimRest(hiMeshes.length > 0 || hiObjs.some((o) => o.visible));
   redraw();
+}
+
+// Is it for this stop of the slider? Lines hidden by a face are for solid ones alone. What
+// is lit whole stands in place of its base, but over see-through faces the edges stay
+// (`under`): drawn first, they keep much of the faces behind them from being filled in.
+const LINES = 0, CLEAR = 1, SOLID = 2;
+const look = () => { const [o] = OPACITY[opacityStop]; return o === 1 ? SOLID : o > 0 ? CLEAR : LINES; };
+function shows({ material: m, userData: { under } }) {
+  if (under) return look() === CLEAR;
+  if (m === M.hiBack || m === PLACED.get(M.hiBack)) return look() === SOLID;
+  return look() !== LINES || ![M.face, M.hiFace, M.hiOnly].includes(m);
+}
+function showBase() {
+  for (const b of bodies) {
+    for (const o of [b.mesh, b.lines]) {
+      if (!o) continue;
+      const lit = o === b.lines && look() === CLEAR ? null : b.lit;
+      o.visible = shows(o) && (o.isInstancedMesh || !lit);
+      if (!o.isInstancedMesh || o.userData.without === lit) continue;
+      const { array } = o.instanceMatrix;
+      o.count = 0;
+      for (let i = 0; i < array.length; i += 16) {
+        if (!lit?.[i / 16]) array.set(b.matrices.subarray(i, i + 16), 16 * o.count++);
+      }
+      o.instanceMatrix.needsUpdate = true;
+      o.userData.without = lit;
+    }
+  }
 }
 
 // Kinds of geometry the reader sends; a fallback is a straight segment
@@ -981,12 +1021,11 @@ function shades(c) {
   return { light, face, edge: face.map((x) => (light < DARK ? x + (1 - x) * 0.45 : x * 0.35)) };
 }
 
-// Draw `obj` at each of `matrices`, 16 numbers apiece, in one call.
+// Draw `obj` at each of `matrices`, 16 numbers apiece, in one call. They may come as an
+// attribute, for several objects to share.
 function atPlaces(obj, matrices) {
-  return Object.assign(obj, {
-    isInstancedMesh: true, instanceMatrix: new THREE.InstancedBufferAttribute(matrices, 16),
-    instanceColor: null, count: matrices.length / 16, frustumCulled: false,
-  });
+  const at = matrices.isBufferAttribute ? matrices : new THREE.InstancedBufferAttribute(matrices, 16);
+  return Object.assign(obj, { isInstancedMesh: true, instanceMatrix: at, instanceColor: null, count: at.count, frustumCulled: false });
 }
 // A placed body's lines: `n` segments of `ends`, eight numbers each, whose length is what
 // segmentArray gives.
@@ -1001,10 +1040,25 @@ function placedLines(ends, n, material, matrices) {
 function linesFrom(texture, start, n, material, matrices) {
   const geo = new THREE.BufferGeometry(), corners = cornersOf(material).length;
   geo.setDrawRange(start * corners, n * corners);
-  const m = PLACED.get(material);
-  const obj = atPlaces(new THREE.Mesh(geo, m), matrices);
+  return texturedLines(geo, texture, material, matrices);
+}
+function texturedLines(geo, texture, material, matrices) {
+  const m = PLACED.get(material), obj = atPlaces(new THREE.Mesh(geo, m), matrices);
+  obj.userData.ends = texture;
   obj.onBeforeRender = () => { m.uniforms.segments.value = texture; m.uniformsNeedUpdate = true; };
   return obj;
+}
+// The `n` segments from `start` on of the first body's `lines`, from the same buffers.
+function linesOf(lines, start, n, material) {
+  const geo = new LineSegmentsGeometry(), from = lines.geometry;
+  for (const [name, at, size] of [['instanceStart', 0, 3], ['instanceEnd', 3, 3], ['segmentTint', 0, 1]]) {
+    const { data } = from.getAttribute(name);
+    geo.setAttribute(name, new THREE.InterleavedBufferAttribute(data, size, start * data.stride + at));
+  }
+  geo.setIndex(cornersOf(material));
+  geo.instanceCount = n;
+  geo.boundingSphere = from.boundingSphere;
+  return new LineSegments2(geo, material);
 }
 const textureWidth = (n) => Math.max(1, Math.ceil(Math.sqrt(n * 2)));
 const segmentArray = (n) => { const w = textureWidth(n); return new Float32Array(Math.ceil(n * 2 / w) * w * 4); };
@@ -1045,6 +1099,9 @@ function buildObjects(geom, wire, tints) {
     matrices: b ? new Float32Array(n.place * 16) : new THREE.Matrix4().toArray(new Float32Array(16)),
     // Wireframe curves come after the edges, so that their rims can be drawn alone.
     s: 0, w: n.seg - n.wire, f: 0, p: 0, v: 0, t: 0, at: 0, mesh: null, lines: null, rim: null, points: [], blocks: null,
+    lit: null, runs: null, partly: null,
+    // Its faces and edges and what is lit of them, as they are and in the coarse form.
+    whole: new THREE.Group(), rough: new THREE.Group(),
   }));
   eachGeom(geom, (id, kind, d, tri, k) => {
     const b = bodies[k];
@@ -1103,18 +1160,20 @@ function buildObjects(geom, wire, tints) {
     }
   });
   bodies.forEach((b, k) => {
-    const add = (obj, order) => {
+    const add = (obj, order, to = root) => {
       obj.renderOrder = order;
-      root.add(obj);
+      to.add(obj);
     };
+    b.rough.visible = false;
+    root.add(b.whole, b.rough);
     if (b.n.tri) {
       b.mesh = new THREE.Mesh(faceGeometry(b.pos, b.nor, b.tri), M.face);
-      add(k ? atPlaces(b.mesh, b.matrices) : b.mesh, ORDER.face);
+      add(k ? atPlaces(b.mesh, b.matrices.slice()) : b.mesh, ORDER.face, b.whole);
     }
     if (b.n.seg) {
       const edges = b.n.seg - b.n.wire;
       if (k) {
-        b.lines = placedLines(b.segs, b.n.seg, M.edges, b.matrices);
+        b.lines = placedLines(b.segs, b.n.seg, M.edges, b.matrices.slice());
         if (b.n.wire) b.rim = linesFrom(b.lines.userData.texture, edges, b.n.wire, M.rim, b.matrices);
       } else {
         const geo = new LineSegmentsGeometry();
@@ -1122,17 +1181,9 @@ function buildObjects(geom, wire, tints) {
         geo.setAttribute('segmentTint', new THREE.InterleavedBufferAttribute(new THREE.InstancedInterleavedBuffer(b.tints, 1, 1), 1, 0));
         geo.setIndex(EDGE_SEGMENT);
         b.lines = new LineSegments2(geo, M.edges);
-        if (b.n.wire) {
-          // The same buffer, from the first wireframe curve on.
-          const rim = new LineSegmentsGeometry(), { data } = geo.getAttribute('instanceStart');
-          rim.setAttribute('instanceStart', new THREE.InterleavedBufferAttribute(data, 3, edges * 6));
-          rim.setAttribute('instanceEnd', new THREE.InterleavedBufferAttribute(data, 3, edges * 6 + 3));
-          rim.instanceCount = b.n.wire;
-          rim.boundingSphere = geo.boundingSphere;
-          b.rim = new LineSegments2(rim, M.rim);
-        }
+        if (b.n.wire) b.rim = linesOf(b.lines, edges, b.n.wire, M.rim);
       }
-      add(b.lines, ORDER.edges);
+      add(b.lines, ORDER.edges, b.whole);
       if (b.rim) add(b.rim, ORDER.rim);
     }
     if (b.n.fall) {
@@ -1220,8 +1271,8 @@ const HEAVY = 5e6;       // triangles a frame, from which a model gets levels
 const HEAVY_BODY = 2e4;  // and those of one body at all its places
 const FINEST = 2048, COARSEST = 32;
 const WORTH = 0.75;      // a level is kept if it has less than this of the one before
-const CELL_PX = [1, 1.5, 2]; // CSS pixels: the first that leaves no more than ENOUGH
-const ENOUGH = 12e6;     // triangles a frame
+const CELL_PX = [1, 1.5, 2, 3]; // CSS pixels: the first that leaves no more than ENOUGH
+const ENOUGH = 9e6;      // triangles a frame
 const BLOCK_COST = [1.5e4, 1e5]; // a run ends where its box would grow, or in any case
 
 // The triangles to draw of a body at one place, two to a segment.
@@ -1279,21 +1330,23 @@ function* levels() {
       geo.setDrawRange(start * 3, count * 3);
       return atPlaces(new THREE.Mesh(geo, M.face), at);
     };
-    // `whole` makes the block's objects as they are, for its places in the array given.
-    const block = ([lo, hi], tri, line, wire, whole) => {
+    // `whole` makes the block's objects as they are, to stand where the attribute given
+    // says. `of` says which of the body's faces or segments it holds.
+    const block = (of, [lo, hi], tri, line, wire, whole) => {
       const diagonal = Math.hypot(...hi.map((x, c) => x - lo[c])), list = [];
       const centre = hi.map((x, c) => (x + lo[c]) / 2), radius = diagonal / 2;
       const level = (cell, tris, segs, make) => {
         const at = new THREE.InstancedBufferAttribute(new Float32Array(b.matrices.length), 16).setUsage(THREE.DynamicDrawUsage);
-        const objs = make(at.array).filter(Boolean);
+        const objs = make(at).filter(Boolean);
         for (const o of objs) {
           o.renderOrder = o.material === M.face ? ORDER.face : ORDER.edges;
-          if (o.isInstancedMesh) o.instanceMatrix = at;
-          o.frustumCulled = o.visible = false;
+          o.frustumCulled = false;
           o.geometry.boundingSphere = ball;
-          root.add(o);
+          b.rough.add(o);
         }
-        list.push({ cell, tris: [cost(0, segs), cost(tris, segs)], objs, at, n: 0 }); // without the faces, and with them
+        // What it costs as lines, see-through and solid.
+        list.push({ cell, base: { tris: [cost(0, segs), cost(tris, segs), cost(tris, segs)], objs, at, n: 0 },
+          lit: { tris: [cost(0, segs), cost(tris, 2 * segs), cost(tris, 2 * segs)], objs: null, at: null, n: 0 } });
       };
       const all = line.ends.length / 8 + wire;
       let last = cost(tri.length / 3, all);
@@ -1316,35 +1369,25 @@ function* levels() {
           return [tri.length ? atPlaces(new THREE.Mesh(faceGeometry(...merge.corners(tri)), M.face), at) : null, lines];
         });
       }
-      blocks.push({ list, centre, radius });
+      blocks.push({ list, centre, radius, of, lit: null });
     };
     const none = { ends: new Float32Array(0), runs: [] };
     if (k) {
-      block(b.corners, b.tri, edgesOf(b, edges[k]), b.n.wire, (at) => [b.mesh && facesOf(at, 0, b.n.tri),
+      block(null, b.corners, b.tri, edgesOf(b, edges[k]), b.n.wire, (at) => [b.mesh && facesOf(at, 0, b.n.tri),
         b.lines && linesFrom(b.lines.userData.texture, 0, b.n.seg, M.edges, at)]);
       b.blocks = blocks;
       yield;
       continue;
     }
     for (const { start, count, box } of blocksOf(faces, 1, (i, c, e) => b.pos[b.tri[i * 3 + e] * 3 + c], 3)) {
-      block(box, b.tri.subarray(start * 3, (start + count) * 3), none, 0, (at) => [facesOf(at, start, count)]);
+      block(['faces', start, count], box, b.tri.subarray(start * 3, (start + count) * 3), none, 0, (at) => [facesOf(at, start, count)]);
       yield;
     }
-    const linesOf = (start, count) => {
-      const geo = new LineSegmentsGeometry(), from = b.lines.geometry;
-      for (const [name, at, size] of [['instanceStart', 0, 3], ['instanceEnd', 3, 3], ['segmentTint', 0, 1]]) {
-        const { data } = from.getAttribute(name);
-        geo.setAttribute(name, new THREE.InterleavedBufferAttribute(data, size, start * data.stride + at));
-      }
-      geo.setIndex(EDGE_SEGMENT);
-      geo.instanceCount = count;
-      return new LineSegments2(geo, M.edges);
-    };
     for (const { runs, start, count, box } of blocksOf(edges[0], 2, (i, c, e) => b.segs[i * 6 + e * 3 + c], 2)) {
-      block(box, new Uint32Array(0), edgesOf(b, runs), 0, () => [linesOf(start, count)]);
+      block(['segs', start, count], box, new Uint32Array(0), edgesOf(b, runs), 0, () => [linesOf(b.lines, start, count, M.edges)]);
       yield;
     }
-    if (b.n.wire) block(b.corners, new Uint32Array(0), none, b.n.wire, () => [linesOf(wires, b.n.wire)]);
+    if (b.n.wire) block(['segs', wires, b.n.wire], b.corners, new Uint32Array(0), none, b.n.wire, () => [linesOf(b.lines, wires, b.n.wire, M.edges)]);
     b.blocks = blocks;
     yield;
   }
@@ -1513,12 +1556,17 @@ function mergeLines({ ends, runs }, lo, cell) {
 const FRUSTUM = new THREE.Frustum(), BALL = new THREE.Sphere(), PLACE = new THREE.Matrix4();
 function pickLevels(px) {
   let tris = 0;
-  const filled = OPACITY[opacityStop][0] > 0 ? 1 : 0;
+  const kind = look();
+  const put = (form, matrices, o) => {
+    for (let c = 0; c < 16; c++) form.at.array[form.n * 16 + c] = matrices[o + c];
+    form.n++;
+    tris += form.tris[kind];
+  };
   // CSS pixels to a unit of length: at a distance of 1, or in the orthographic view at any.
   const scale = view.clientHeight / 2 * (camera === ortho ? ortho.zoom / ortho.top : 1 / Math.tan(persp.fov * Math.PI / 360));
   for (const { blocks, matrices } of bodies) {
-    for (const { list, centre, radius } of blocks || []) {
-      for (const l of list) l.n = 0;
+    for (const { list, centre, radius, lit } of blocks || []) {
+      for (const l of list) l.base.n = l.lit.n = 0;
       for (let o = 0; o < matrices.length; o += 16) {
         PLACE.fromArray(matrices, o);
         const grown = PLACE.getMaxScaleOnAxis();
@@ -1529,10 +1577,9 @@ function pickLevels(px) {
         const most = px * near / (scale * grown);
         let i = list.length - 1;
         while (list[i].cell > most) i--;
-        const l = list[i];
-        for (let c = 0; c < 16; c++) l.at.array[l.n * 16 + c] = matrices[o + c];
-        l.n++;
-        tris += l.tris[filled];
+        const form = lit?.[o / 16] ? list[i].lit : list[i].base;
+        form.at ||= new THREE.InstancedBufferAttribute(new Float32Array(matrices.length), 16).setUsage(THREE.DynamicDrawUsage);
+        put(form, matrices, o);
       }
     }
   }
@@ -1543,33 +1590,74 @@ function showCoarse() {
   if (!bodies.some((b) => b.blocks)) return false;
   camera.updateMatrixWorld();
   FRUSTUM.setFromProjectionMatrix(PLACE.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+  for (const b of bodies) if (b.blocks) lightBlocks(b);
   for (const px of CELL_PX) if (pickLevels(px) <= ENOUGH) break;
   for (const b of bodies) {
     if (!b.blocks) continue;
-    b.shown = b.mesh?.visible;
-    if (b.mesh) b.mesh.visible = false;
-    if (b.lines) b.lines.visible = false;
+    b.whole.visible = false;
+    b.rough.visible = true;
     for (const { list } of b.blocks) {
-      for (const { objs, at, n } of list) {
-        at.clearUpdateRanges();
-        at.addUpdateRange(0, n * 16);
-        at.needsUpdate = true;
-        for (const obj of objs) {
-          if (obj.isInstancedMesh) obj.count = n;
-          obj.visible = n > 0 && (obj.material !== M.face || b.shown);
+      for (const [i, l] of list.entries()) {
+        if (l.lit.n && !l.lit.objs) {
+          l.lit.objs = l.base.objs.flatMap((o) => litCopies(o, o.material === M.face ? ['hiOnly'] : ['edges', 'hiLine'], l.lit.at, b.rough));
+          // What hides behind faces may be coarser still.
+          const back = list[Math.min(i + 2, list.length - 1)].base.objs.filter((o) => o.material !== M.face);
+          l.lit.objs.push(...back.flatMap((o) => litCopies(o, ['hiBack'], l.lit.at, b.rough)));
+        }
+        for (const { objs, at, n } of [l.base, l.lit]) {
+          if (!objs) continue;
+          at.clearUpdateRanges();
+          at.addUpdateRange(0, n * 16);
+          at.needsUpdate = true;
+          for (const obj of objs) {
+            if (obj.isInstancedMesh) obj.count = n;
+            obj.visible = n > 0 && shows(obj);
+          }
         }
       }
     }
+    for (const o of b.partly || []) o.visible = shows(o);
   }
   return true;
 }
 function showWhole() {
-  for (const { blocks, shown, mesh, lines } of bodies) {
-    if (!blocks) continue;
-    for (const { list } of blocks) for (const { objs } of list) for (const obj of objs) obj.visible = false;
-    if (mesh) mesh.visible = shown;
-    if (lines) lines.visible = true;
+  for (const b of bodies) { b.whole.visible = true; b.rough.visible = false; }
+}
+// A level's object in each of `kinds`, drawn from the same buffers at the places `at`.
+function litCopies(obj, kinds, at, group) {
+  const { geometry: geo, userData: { ends } } = obj;
+  return kinds.map((k) => {
+    const o = obj.material === M.face ? atPlaces(new THREE.Mesh(geo, M[k]), at)
+      : ends ? texturedLines(geo, ends, M[k], at) : new LineSegments2(geo, M[k]);
+    o.renderOrder = ORDER[k];
+    o.userData.under = k === 'edges';
+    o.frustumCulled = false;
+    group.add(o);
+    return o;
+  });
+}
+// Which blocks of a body are lit whole. What is lit in the others is drawn as it is. Done
+// once for a highlight, when the view first moves.
+function lightBlocks(b) {
+  if (b.partly || !(b.lit || b.runs)) return;
+  b.partly = [];
+  if (!b.runs) {
+    for (const block of b.blocks) block.lit = b.lit;
+    return;
   }
+  const rest = { faces: [], segs: [] }, next = { faces: 0, segs: 0 };
+  for (const block of b.blocks) { // these follow one another, as the runs do
+    const [kind, start, count] = block.of, runs = b.runs[kind], within = [];
+    while (next[kind] < runs.length && runs[next[kind]][0] + runs[next[kind]][1] <= start) next[kind]++;
+    for (let i = next[kind]; i < runs.length && runs[i][0] < start + count; i++) {
+      const from = Math.max(start, runs[i][0]);
+      within.push([from, Math.min(start + count, runs[i][0] + runs[i][1]) - from]);
+    }
+    if (amount(within) === count) block.lit = [1];
+    else rest[kind].push(...within);
+  }
+  b.partly = litRuns(b, joined(rest.faces), joined(rest.segs), null);
+  for (const o of b.partly) b.rough.add(o);
 }
 
 // ---- up axis ----
@@ -1734,17 +1822,20 @@ function lit(out, body) {
   return out.get(body);
 }
 
-// Copy the given runs of `src` (in units of `size` numbers) into one array, `out` or a new one,
-// merging runs that sit next to each other into one copy.
-function gatherRuns(src, runs, size, out) {
-  runs.sort((a, b) => a[0] - b[0]);
-  let total = 0;
-  for (const [, n] of runs) total += n;
-  out ||= new src.constructor(total * size);
+// Runs [start, count] in order, those that sit next to each other made one.
+function joined(runs) {
+  const out = [];
+  for (const [start, n] of runs.sort((a, b) => a[0] - b[0])) {
+    const last = out.at(-1);
+    if (last && last[0] + last[1] === start) last[1] += n; else out.push([start, n]);
+  }
+  return out;
+}
+const amount = (runs) => runs.reduce((sum, r) => sum + r[1], 0);
+// Copy the given runs of `src` (in units of `size` numbers) into one array, `out` or a new one.
+function gatherRuns(src, runs, size, out = new src.constructor(amount(runs) * size)) {
   let at = 0;
-  for (let i = 0; i < runs.length;) {
-    let [start, n] = runs[i++];
-    while (i < runs.length && runs[i][0] === start + n) n += runs[i++][1];
+  for (const [start, n] of runs) {
     out.set(src.subarray(start * size, (start + n) * size), at);
     at += n * size;
   }
@@ -1761,14 +1852,14 @@ function selectNode(node, place = null) {
   // repeated part at every place.
   const hl = new Set(HLMAP[node.id]);
   for (const id of hl) if (ranges.has(id)) lit(out, ranges.get(id).body).ids.add(id);
-  for (const [k, { ids, at }] of out) highlight(bodies[k], k > 0, ids, at, (id) => id === node.id || hl.has(id));
-  for (const o of hiObjs) root.add(o);
+  for (const [k, { ids, at }] of out) highlight(bodies[k], ids, at, (id) => id === node.id || hl.has(id));
   showFaces();
+  redraw(true); // passing over the rows of a large model is a move as well
 }
 
-// Light up the things `ids` of one body: of a `placed` one at the places `at`, or at all
+// Light up the things `ids` of one body: of a repeated part at the places `at`, or at all
 // when there are none in it.
-function highlight(body, placed, ids, at, isPicked) {
+function highlight(b, ids, at, isPicked) {
   const segRuns = [], ptRuns = [], faceRuns = [];
   for (const id of ids) {
     const r = ranges.get(id);
@@ -1787,36 +1878,57 @@ function highlight(body, placed, ids, at, isPicked) {
       hiMeshes.push(r.obj);
     }
   }
-  const matrices = at.size ? gatherRuns(body.matrices, [...at].map((i) => [i, 1]), 16) : body.matrices.slice();
-  const put = (obj, order) => {
-    obj.renderOrder = order;
-    hiObjs.push(placed && !obj.isInstancedMesh ? atPlaces(obj, matrices) : obj);
-  };
-  if (faceRuns.length) {
-    // The merged faces' own vertices, by a smaller index.
-    const geo = new THREE.BufferGeometry(), all = body.mesh.geometry;
-    for (const k of ['position', 'normal']) geo.setAttribute(k, all.getAttribute(k));
-    geo.setIndex(new THREE.BufferAttribute(gatherRuns(all.index.array, faceRuns, 3), 1));
-    geo.boundingSphere = all.boundingSphere;
-    put(new THREE.Mesh(geo, M.hiFace), ORDER.hiFace);
-  }
-  if (segRuns.length) {
-    const n = segRuns.reduce((sum, r) => sum + r[1], 0);
-    const segs = gatherRuns(body.segs, segRuns, body.wide, placed ? segmentArray(n) : undefined);
-    const geo = placed ? null : new LineSegmentsGeometry().setPositions(segs);
-    for (const k of ['hiBack', 'hiLine']) put(placed ? placedLines(segs, n, M[k], matrices) : new LineSegments2(geo, M[k]), ORDER[k]);
-  }
+  const faces = joined(faceRuns), segs = joined(segRuns), placed = b !== bodies[0];
+  const matrices = !placed ? null : at.size ? gatherRuns(b.matrices, joined([...at].map((i) => [i, 1])), 16) : b.matrices;
+  const whole = amount(faces) === b.n.tri && amount(segs) === b.n.seg;
+  if (whole) b.lit = Uint8Array.from({ length: b.matrices.length / 16 }, (_, i) => (!at.size || at.has(i) ? 1 : 0));
+  if (!placed) b.runs = { faces, segs };
+  const put = (obj, to) => { hiObjs.push(obj); to.add(obj); };
+  // The coarse form has its own for all but some of a repeated part.
+  for (const o of litRuns(b, faces, segs, matrices, whole)) put(o, placed && !whole ? root : b.whole);
   if (ptRuns.length) {
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(gatherRuns(body.pts, ptRuns, 3), 3));
-    put(new THREE.Points(geo, M.hiPt), ORDER.hiPt);
+    geo.setAttribute('position', new THREE.BufferAttribute(gatherRuns(b.pts, joined(ptRuns), 3), 3));
+    const obj = new THREE.Points(geo, M.hiPt);
+    obj.renderOrder = ORDER.hiPt;
+    put(placed ? atPlaces(obj, matrices) : obj, root);
   }
+}
+// The objects that light up the given runs of a body's triangles and segments, for a
+// repeated part at `matrices`. What they take from the body's own buffers is `lent`.
+function litRuns(b, faces, segs, matrices, whole = false) {
+  const out = [];
+  const put = (obj, k, lent) => {
+    obj.renderOrder = ORDER[k];
+    obj.userData.lent = lent;
+    out.push(obj);
+  };
+  if (faces.length) {
+    const geo = new THREE.BufferGeometry(), all = b.mesh.geometry, one = faces.length === 1;
+    for (const k of ['position', 'normal']) geo.setAttribute(k, all.getAttribute(k));
+    geo.setIndex(one ? all.index : new THREE.BufferAttribute(gatherRuns(all.index.array, faces, 3), 1));
+    if (one) geo.setDrawRange(faces[0][0] * 3, faces[0][1] * 3);
+    geo.boundingSphere = all.boundingSphere;
+    const k = whole ? 'hiOnly' : 'hiFace', obj = new THREE.Mesh(geo, M[k]);
+    put(matrices ? atPlaces(obj, matrices) : obj, k, { index: one });
+  }
+  if (segs.length) {
+    const n = amount(segs), one = segs.length === 1;
+    const own = one ? null : gatherRuns(b.segs, segs, b.wide, matrices ? segmentArray(n) : undefined);
+    const geo = own && !matrices ? new LineSegmentsGeometry().setPositions(own) : null;
+    geo?.setIndex(EDGE_SEGMENT);
+    for (const k of ['hiBack', 'hiLine']) {
+      if (one) put(matrices ? linesFrom(b.lines.userData.texture, segs[0][0], n, M[k], matrices) : linesOf(b.lines, segs[0][0], n, M[k]), k, {});
+      else put(matrices ? placedLines(own, n, M[k], matrices) : new LineSegments2(geo, M[k]), k, null);
+    }
+  }
+  return out;
 }
 
 // While something is highlighted, the rest of the model fades back. The lines
 // stay opaque and only darken: blended, the overlapping ends of neighbouring
 // segments would add up into brighter dots.
-const DIM = new THREE.Color().setRGB(0.5, 0.5, 0.5, THREE.SRGBColorSpace).r;
+const DIM_SRGB = 0.5, DIM = new THREE.Color().setRGB(DIM_SRGB, 0, 0, THREE.SRGBColorSpace).r;
 function dimRest(on) {
   const k = on ? DIM : 1;
   M.edges.color.setScalar(k);
@@ -1826,15 +1938,24 @@ function dimRest(on) {
 
 function clearHighlight() {
   dimRest(false);
-  for (const o of hiObjs) {
-    root.remove(o);
-    // The faces' vertices are the merged mesh's; disposing would free them there.
-    if (o.material === M.hiFace) for (const k of ['position', 'normal']) o.geometry.deleteAttribute(k);
+  for (const o of [...hiObjs, ...bodies.flatMap((b) => b.partly || [])]) {
+    o.removeFromParent();
+    // Disposing would free the body's own buffers as well.
+    const { lent } = o.userData, geo = o.geometry;
+    for (const k of lent ? Object.keys(geo.attributes) : []) {
+      if (o.isMesh && !o.isLineSegments2 || geo.attributes[k].isInterleavedBufferAttribute) geo.deleteAttribute(k);
+    }
+    if (lent?.index) geo.setIndex(null);
     dispose(o);
   }
+  for (const b of bodies) {
+    if (b.partly) for (const block of b.blocks) block.lit = null;
+    b.lit = b.runs = b.partly = null;
+  }
+  showBase();
   for (const m of hiMeshes) m.material = M.mesh;
   hiNode = null; hiPlace = null; hiObjs = []; hiMeshes = [];
-  redraw();
+  redraw(true);
 }
 
 // ---- tree build (native <details>/<summary>) ----

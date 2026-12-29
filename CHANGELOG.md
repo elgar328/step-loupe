@@ -37,8 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open faster and in less memory. Its contents carry the same numbers in the
   tree wherever it is placed. This needs WebGL 2.
 - A large model turns, zooms and follows the sidebar's edge smoothly: while the
-  view moves it is drawn in a coarser form, off by about a pixel, and whole
+  view moves it is drawn in a coarser form, off by a pixel or two, and whole
   again as soon as the view rests. This needs WebGL 2.
+- Selecting a large assembly, or passing over its rows in the tree, no longer
+  slows the view: what is selected takes the coarser form too while things move.
 - Selecting a face, or a dimension or tolerance on one, colours the face as
   well as its edges. Selected edges behind a face show through it, darker.
 
