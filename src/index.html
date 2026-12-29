@@ -244,7 +244,7 @@
     display: flex; align-items: flex-start; gap: 0;
     padding: 3px 6px; border-radius: 6px; cursor: pointer;
     font-size: var(--fs-row); line-height: 1.45; color: var(--text);
-    user-select: none;
+    user-select: none; -webkit-user-select: none;
   }
   .row:hover { background: var(--row-hover); }
   .row.sel { background: var(--row-sel); }
@@ -654,6 +654,8 @@ const SIDE_KEY = 'step-loupe-side'; // read by the script beside #side
     moved = false;
     edge.setPointerCapture(e.pointerId);
   });
+  // Safari would select the text the pointer passes over.
+  edge.addEventListener('mousedown', (e) => e.preventDefault());
   edge.addEventListener('pointermove', (e) => {
     if (!edge.hasPointerCapture(e.pointerId)) return;
     moved = true;
