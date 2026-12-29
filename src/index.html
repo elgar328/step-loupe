@@ -158,24 +158,30 @@
   }
   #vm-panel > * { flex: none; }
   #vm-panel[hidden] { display: none; }   /* display:flex would beat [hidden] */
-  .vm-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 6px 5px 8px; min-height: 34px; }
-  .seg { flex: none; display: inline-flex; padding: 2px; background: var(--well); border-radius: 8px; }
+  /* The settings: names on the left, controls in a column as wide as the widest. */
+  .vm-set {
+    display: grid; grid-template-columns: 1fr minmax(0, max-content); align-items: center;
+    gap: 10px 12px; padding: 5px 6px 5px 8px;
+  }
+  .seg { flex: auto; display: flex; padding: 2px; background: var(--well); border-radius: 8px; }
   .seg button {
-    font-size: 11.5px; font-weight: 500; color: var(--muted); background: none; border: 0;
+    flex: auto; font-size: 11.5px; font-weight: 500; color: var(--muted); background: none; border: 0;
     border-radius: 6px; padding: 4px 9px; cursor: pointer;
   }
-  .segs { flex: none; display: flex; gap: 6px; }
+  .segs { display: flex; gap: 6px; }
   #seg-up button { min-width: 34px; } /* the same with a minus sign or without */
-  #up-rev { display: inline-flex; align-items: center; gap: 5px; }
+  #up-rev { display: flex; align-items: center; justify-content: center; gap: 5px; }
   #up-rev svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .seg button[aria-pressed="true"] { color: #fff; background: var(--chip); box-shadow: 0 1px 2px #0006; }
   /* A slider with a dot at each of its five stops. The thumb's middle goes from half a
      thumb inside one end to half a thumb inside the other, and the dots with it. */
   .stops {
-    --thumb: 16px; --gap: 30px;
-    --track: radial-gradient(circle, var(--muted) 1.5px, transparent 2px) calc((var(--thumb) - var(--gap)) / 2) 0 / var(--gap) 100% repeat-x, var(--well);
-    flex: none; appearance: none; -webkit-appearance: none; margin: 0; cursor: pointer;
-    width: calc(var(--thumb) + 4 * var(--gap)); height: 26px; background: none; border-radius: 8px;
+    --thumb: 16px;
+    --dot: radial-gradient(circle, var(--muted) 1.5px, transparent 2px);
+    --at: 0 / var(--thumb) 100% no-repeat; /* a dot in a box as wide as the thumb */
+    --track: var(--dot) 0% var(--at), var(--dot) 25% var(--at), var(--dot) 50% var(--at), var(--dot) 75% var(--at), var(--dot) 100% var(--at), var(--well);
+    appearance: none; -webkit-appearance: none; margin: 0; cursor: pointer;
+    width: 100%; min-width: 0; height: 26px; background: none; border-radius: 8px;
   }
   .stops::-webkit-slider-runnable-track { height: 8px; border-radius: 4px; background: var(--track); }
   .stops::-moz-range-track { height: 8px; border-radius: 4px; background: var(--track); }
@@ -318,12 +324,19 @@
     #vm-btn { width: 44px; height: 44px; }
     #vm-btn svg { width: 26px; height: 26px; }
     #vm-panel { font-size: 14px; }
-    .vm-row, .vm-act { min-height: 44px; }
+    .vm-set { row-gap: 8px; }
+    .vm-act { min-height: 44px; }
     .vm-act { font-size: 14px; }
     .seg button { font-size: 13px; padding: 7px 11px; }
-    .stops { --thumb: 24px; --gap: 38px; height: 44px; }
+    .stops { --thumb: 24px; height: 36px; }
     .chev { position: relative; }
     .chev::after { content: ''; position: absolute; inset: -5px; }
+  }
+  /* the narrowest phones: the menu still fits */
+  @media (max-width: 355px) {
+    .vm-set { column-gap: 8px; }
+    .seg button { font-size: 12px; padding-inline: 5px; }
+    #seg-up button { min-width: 28px; }
   }
 </style>
 </head>
@@ -376,17 +389,16 @@
     <div id="vm">
       <button type="button" id="vm-btn" title="View settings" aria-label="View settings" aria-expanded="false" aria-controls="vm-panel"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sliders-horizontal"/></svg></button>
       <div id="vm-panel" hidden>
-        <div class="vm-row">Up axis
+        <div class="vm-set">
+          <span>Up axis</span>
           <div class="segs">
             <div class="seg" id="seg-up"><button type="button" data-v="x" aria-pressed="false">X</button><button type="button" data-v="y" aria-pressed="true">Y</button><button type="button" data-v="z" aria-pressed="false">Z</button></div>
             <div class="seg"><button type="button" id="up-rev" title="Turn the model upside down" aria-pressed="false"><svg aria-hidden="true"><use href="#i-turn-over"/></svg>Reverse</button></div>
           </div>
-        </div>
-        <div class="vm-row">Projection
+          <span>Projection</span>
           <div class="seg" id="seg-proj"><button type="button" data-v="persp" aria-pressed="true">Perspective</button><button type="button" data-v="ortho" aria-pressed="false">Orthographic</button></div>
-        </div>
-        <div class="vm-row"><label for="opacity">Opacity</label>
-          <input type="range" class="stops" id="opacity" min="0" max="4" step="1" value="4">
+          <label for="transparency">Transparency</label>
+          <input type="range" class="stops" id="transparency" min="0" max="4" step="1" value="0">
         </div>
         <hr>
         <button type="button" class="vm-act" id="vm-fit" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-scan"/></svg>Fit to view</button>
@@ -774,16 +786,16 @@ let ranges = new Map();
 // { body, at }. Every place lists the same nodes, so a node there means nothing without it.
 let places = new Map();
 let faceCount = [0, 0]; // the file's faces, and how many of them are filled
-// The stops of the opacity slider: how opaque the faces are, and the selected ones over
-// them. They lie closer at the low end, as faces behind one another add up: two at 0.5
-// hide 75%. Past that, faces showing through in the order of the file, not of their
-// depth, would look wrong.
-const OPACITY = [[0, 0], [0.12, 0.35], [0.28, 0.5], [0.5, 0.7], [1, 1]];
+// The stops of the transparency slider, from solid faces to lines alone: how opaque the
+// faces are, and the selected ones over them. They lie closer at the clear end, as faces
+// behind one another add up: two at 0.5 hide 75%. Between that and solid, faces showing
+// through in the order of the file, not of their depth, would look wrong.
+const OPACITY = [[1, 1], [0.5, 0.7], [0.28, 0.5], [0.12, 0.35], [0, 0]];
 let opacityStop = storedStop();
 function storedStop() {
   const v = stored(FACES_KEY);
   const at = OPACITY.findIndex(([o]) => o === ({ off: 0, clear: 0.28 }[v] ?? parseFloat(v))); // words: from before the slider
-  return at < 0 ? OPACITY.length - 1 : at;
+  return Math.max(at, 0);
 }
 // The highlight: copies of the selected edges/vertices/faces drawn over the base,
 // and the meshes switched to the highlight material.
@@ -1201,9 +1213,9 @@ function setOpacity(stop) {
   showFaces();
 }
 function putOpacity() {
-  const el = document.getElementById('opacity');
+  const el = document.getElementById('transparency');
   el.value = opacityStop;
-  el.setAttribute('aria-valuetext', `${Math.round(OPACITY[opacityStop][0] * 100)}%`);
+  el.setAttribute('aria-valuetext', `${Math.round((1 - OPACITY[opacityStop][0]) * 100)}%`);
 }
 function viewSize() {
   return lastFit.isEmpty() ? 1 : lastFit.getSize(new THREE.Vector3()).length() || 1;
@@ -1220,7 +1232,7 @@ document.getElementById('vm-btn').addEventListener('click', () =>
 for (const b of document.getElementById('seg-up').children) b.addEventListener('click', () => setUp((upAxis.startsWith('-') ? '-' : '') + b.dataset.v));
 document.getElementById('up-rev').addEventListener('click', () => setUp(upAxis.startsWith('-') ? upAxis.at(-1) : `-${upAxis}`));
 for (const b of document.getElementById('seg-proj').children) b.addEventListener('click', () => setProjection(b.dataset.v));
-document.getElementById('opacity').addEventListener('input', (e) => setOpacity(Number(e.target.value)));
+document.getElementById('transparency').addEventListener('input', (e) => setOpacity(Number(e.target.value)));
 document.getElementById('vm-fit').addEventListener('click', () => { openMenu(false); fitCamera(lastFit); });
 pressSeg('seg-proj', camera === ortho ? 'ortho' : 'persp');
 putOpacity();

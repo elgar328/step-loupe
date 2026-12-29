@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that have no area, and a face's details say why.
 - While a file opens, the view lists the steps it goes through and how far the
   one at hand has come.
-- **Opacity** in the view menu: a slider from solid faces through three
+- **Transparency** in the view menu: a slider from solid faces through three
   see-through steps to lines alone. The choice is remembered.
 - Solid faces show the colours the file gives its parts and faces, with edges
   lighter or darker than the face they bound, under light with highlights.
