@@ -570,6 +570,11 @@ function resize() {
 function updateProjection() {
   persp.aspect = aspect; persp.updateProjectionMatrix();
   ortho.left = -ortho.top * aspect; ortho.right = ortho.top * aspect; ortho.updateProjectionMatrix();
+  // The way from a pixel to the eye, (zw - pixel * xy, 1): worked out here, as handing the
+  // shader each vertex's place would take memory for every triangle drawn.
+  const y = camera === ortho ? 0 : Math.tan(persp.fov * Math.PI / 360), x = y * aspect;
+  const { width, height } = renderer.domElement;
+  LOOK.eye.value.set(2 * x / width, 2 * y / height, x, y);
 }
 window.addEventListener('resize', resize);
 (function loop() {
@@ -590,7 +595,7 @@ const M = {
   hiFace: new THREE.MeshLambertMaterial({ color: HI_FACE, side: THREE.DoubleSide, forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2 }),
   // Pushed back a little so a highlighted copy drawn over an edge, at the same
   // depth, always wins; vertices and highlights keep their true depth.
-  // Colours come per segment: edges grey, wireframe curves amber (EDGE_RGB, WIRE_RGB).
+  // Each segment has a tint (lineTint below).
   edges: new LineMaterial({ color: 0xffffff, vertexColors: true, linewidth: 1.2, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }),
   // The selected edges where a face hides them: drawn dark through everything, then
   // covered by hiLine where they are in sight.
@@ -604,6 +609,75 @@ const M = {
 };
 const EDGE_RGB = [0.80, 0.83, 0.88], WIRE_RGB = [0.95, 0.68, 0.33];
 
+// Solid faces take the file's colours, and edges a shade of the face they bound. A face's
+// vertices and an edge's segments carry a tint, a column of `palette`: 0 for FACE, WIRE
+// for a wireframe curve. Its rows are the face's colour and that of its edges. See-through
+// faces and lines alone (`solid` at 0) are grey, their edges light.
+const WIRE = 255;
+const palette = new THREE.DataTexture(new Uint8Array(256 * 2 * 4).fill(255), 256, 2);
+palette.colorSpace = THREE.SRGBColorSpace;
+const LOOK = { solid: { value: 1 }, palette: { value: palette }, eye: { value: new THREE.Vector4() } };
+const rgb = (c) => `vec3( ${c.map((x) => x.toFixed(2)).join(', ')} )`;
+Object.assign(M.edges.uniforms, LOOK);
+for (const [from, to] of [
+  ['attribute vec3 instanceColorStart;', 'attribute float segmentTint;'],
+  ['attribute vec3 instanceColorEnd;', `
+    uniform float solid;
+    uniform sampler2D palette;
+    vec3 lineTint( float tint ) {
+      if ( tint > 254.5 ) return ${rgb(WIRE_RGB)};
+      return solid > 0.5 ? texture2D( palette, vec2( ( tint + 0.5 ) / 256.0, 0.75 ) ).rgb : ${rgb(EDGE_RGB)};
+    }`],
+  ['( position.y < 0.5 ) ? instanceColorStart : instanceColorEnd', 'lineTint( segmentTint )'],
+]) M.edges.vertexShader = swapped(M.edges.vertexShader, from, to);
+
+// Solid faces are lit in the camera's axes: a key light from LIGHT_FROM, a weak one from
+// the other side, sky above and ground below, and a soft highlight. See-through ones keep
+// the plain light.
+for (const m of [M.face, M.hiFace]) {
+  m.defines = m === M.face ? { TINTED: '' } : {};
+  m.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, LOOK);
+    shader.vertexShader = swapped(shader.vertexShader, 'void main() {', `
+      #ifdef TINTED
+        attribute float tint;
+        varying float vTint;
+      #endif
+      void main() {
+        #ifdef TINTED
+          vTint = tint + 127.0; // a signed byte
+        #endif`);
+    shader.fragmentShader = swapped(shader.fragmentShader, 'void main() {', `
+      uniform float solid;
+      uniform vec4 eye;
+      #ifdef TINTED
+        uniform sampler2D palette;
+        varying float vTint;
+      #endif
+      vec3 studio( vec3 color, vec3 gloss, vec3 n, vec3 v ) {
+        const vec3 SKY = vec3( 0.30, 0.33, 0.38 ), GROUND = vec3( 0.10, 0.095, 0.09 );
+        vec3 key = normalize( ${rgb(LIGHT_FROM.toArray())} ), fill = normalize( vec3( 0.8, -0.35, 0.5 ) );
+        vec3 light = mix( GROUND, SKY, n.y * 0.5 + 0.5 )
+          + vec3( 0.86, 0.84, 0.80 ) * max( dot( n, key ), 0.0 )
+          + vec3( 0.10, 0.12, 0.16 ) * max( dot( n, fill ), 0.0 );
+        float shine = max( dot( n, normalize( key + v ) ), 0.0 );
+        float graze = pow( clamp( 1.0 - dot( n, v ), 0.0, 1.0 ), 5.0 );
+        return color * light + gloss * ( 0.10 * pow( shine, 18.0 ) + 0.16 * pow( shine, 90.0 ) + SKY * 0.5 * graze );
+      }
+      void main() {`);
+    shader.fragmentShader = swapped(shader.fragmentShader, '#include <opaque_fragment>', `
+      if ( solid > 0.5 ) {
+        vec3 color = diffuse, gloss = vec3( 1.0 );
+        #ifdef TINTED
+          gloss = diffuse; // white, or darker while something is highlighted
+          color *= texture2D( palette, vec2( ( floor( vTint + 0.5 ) + 0.5 ) / 256.0, 0.25 ) ).rgb;
+        #endif
+        outgoingLight = studio( color, gloss, normal, normalize( vec3( eye.zw - gl_FragCoord.xy * eye.xy, 1.0 ) ) );
+      }
+      #include <opaque_fragment>`);
+  };
+}
+
 // A line's segment is three quads, two of them its round ends. Edges are too thin for
 // those to show, and most of what is drawn, so they do without, which draws a large model
 // some three times faster. What cuts the ends round must go with them: it would eat into
@@ -611,7 +685,7 @@ const EDGE_RGB = [0.80, 0.83, 0.88], WIRE_RGB = [0.95, 0.68, 0.33];
 const SEGMENT = [0, 2, 1, 2, 3, 1, 2, 4, 3, 4, 5, 3, 4, 6, 5, 6, 7, 5], EDGE_SEGMENT = SEGMENT.slice(6, 12);
 M.edges.fragmentShader = swapped(M.edges.fragmentShader, 'if ( len2 > 1.0 ) discard;', '');
 function swapped(shader, from, to) {
-  if (!shader.includes(from)) throw new Error(`the line shader has no "${from}"`);
+  if (!shader.includes(from)) throw new Error(`the shader has no "${from}"`);
   return shader.replaceAll(from, to);
 }
 
@@ -619,7 +693,7 @@ function swapped(shader, from, to) {
 // points three.js does that itself. Its wide lines are instances already, one to a
 // segment, so theirs come from a texture instead: two texels to a segment, its ends. A
 // vertex finds its segment, and its corner of it, by its number.
-// An end's fourth value is its dash distance, or for a coloured line 1 on a wireframe.
+// An end's fourth value is its dash distance, or for an edge its tint.
 const PLACED = new Map();
 const cornersOf = (material) => (material === M.edges ? EDGE_SEGMENT : SEGMENT);
 for (const k of ['edges', 'hiBack', 'hiLine', 'fallback']) {
@@ -628,11 +702,11 @@ for (const k of ['edges', 'hiBack', 'hiLine', 'fallback']) {
   m.uniforms = { ...M[k].uniforms, segments: { value: null } };
   const corners = cornersOf(M[k]);
   const swap = (from, to) => { m.vertexShader = swapped(m.vertexShader, from, to); };
-  for (const a of ['vec3 instanceStart', 'vec3 instanceEnd', 'vec3 instanceColorStart', 'vec3 instanceColorEnd', 'float instanceDistanceStart', 'float instanceDistanceEnd']) {
+  const colors = k === 'edges' ? ['float segmentTint'] : ['vec3 instanceColorStart', 'vec3 instanceColorEnd'];
+  for (const a of ['vec3 instanceStart', 'vec3 instanceEnd', ...colors, 'float instanceDistanceStart', 'float instanceDistanceEnd']) {
     swap(`attribute ${a};`, '');
   }
-  const rgb = (c) => `vec3( ${c.map((x) => x.toFixed(2)).join(', ')} )`;
-  swap('( position.y < 0.5 ) ? instanceColorStart : instanceColorEnd', `mix( ${rgb(EDGE_RGB)}, ${rgb(WIRE_RGB)}, segmentEnd( 0 ).w )`);
+  if (k === 'edges') swap('lineTint( segmentTint )', 'lineTint( segmentEnd( 0 ).w )');
   swap('instanceDistanceStart', 'segmentEnd( 0 ).w');
   swap('instanceDistanceEnd', 'segmentEnd( 1 ).w');
   swap('vec4( instanceStart, 1.0 )', 'instanceMatrix * vec4( segmentEnd( 0 ).xyz, 1.0 )');
@@ -715,6 +789,7 @@ function showFaces() {
     if (m.transparent !== clear) { m.transparent = clear; m.needsUpdate = true; }
   }
   M.hiPt.depthTest = M.hiPt.depthWrite = !on;
+  LOOK.solid.value = on && !clear ? 1 : 0;
   for (const b of bodies) if (b.mesh) b.mesh.visible = on;
   for (const o of hiObjs) if ([M.hiFace, M.hiBack, PLACED.get(M.hiBack)].includes(o.material)) o.visible = on;
   const [all, filled] = faceCount, note = document.getElementById('unfilled');
@@ -743,6 +818,61 @@ function eachGeom(geom, fn) {
       at += nd; ti += nt;
     }
   }
+}
+
+// Give each face of the file the tint of its colour, its own or that of the solid or
+// surface body it is in, and each edge that of the darker face it bounds. Fills the palette
+// and returns the tints by node id. `nodes` come children first, their `children` as the
+// reader sends them (linkTree).
+function paint(nodes, groups) {
+  const colors = [], tints = [], byId = [], known = new Map(), light = [];
+  const [faceRow, edgeRow] = [0, 1].map((r) => palette.image.data.subarray(r * 1024, (r + 1) * 1024));
+  const tintOf = (hex) => {
+    let t = known.get(hex);
+    if (t !== undefined) return t;
+    const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+    const shown = shades(c), face = shown.face.map((x) => Math.round(x * 255));
+    if (known.size < WIRE) {
+      t = known.size;
+      light[t] = shown.light;
+      faceRow.set(face, t * 4);
+      edgeRow.set(shown.edge.map((x) => Math.round(x * 255)), t * 4);
+    } else { // no column left: the nearest colour there is
+      const off = (k) => face.reduce((sum, x, i) => sum + (x - faceRow[k * 4 + i]) ** 2, 0);
+      t = 0;
+      for (let k = 1; k < WIRE; k++) if (off(k) < off(t)) t = k;
+    }
+    known.set(hex, t);
+    return t;
+  };
+  tintOf(`#${FACE.toString(16)}`);
+  for (const n of nodes) byId[n.id] = n;
+  const pass = (refs, color) => {
+    for (const r of refs) if (r >= 0) colors[r] = color; else pass(groups[-1 - r].children || [], color);
+  };
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const n = nodes[i];
+    if (!['Solid', 'Surface body', 'Face'].includes(n.kind)) continue;
+    const color = n.meta?.find(([k]) => k === 'color')?.[1] ?? colors[n.id];
+    if (n.kind !== 'Face') { if (color) pass(n.children || [], color); continue; }
+    const t = tints[n.id] = color ? tintOf(color) : 0;
+    for (const b of n.children || []) {
+      for (const e of byId[b].children || []) if (!(light[tints[e]] <= light[t])) tints[e] = t;
+    }
+  }
+  palette.needsUpdate = true;
+  return tints;
+}
+// How a colour is shown: black a little lifted, to stand out from the view behind it; and
+// its edges, as much darker than a light face as they are lighter than a dark one. In
+// between they jump: a shade that passed over smoothly would be the face's own somewhere.
+const DARK = 0.42;
+function shades(c) {
+  const lin = c.map((x) => (x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4));
+  const y = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+  const light = y <= 0.0031308 ? y * 12.92 : 1.055 * y ** (1 / 2.4) - 0.055; // as the eye sees it
+  const face = c.map((x) => Math.min(1, x + Math.max(0, 0.18 - light)));
+  return { light, face, edge: face.map((x) => (light < DARK ? x + (1 - x) * 0.45 : x * 0.35)) };
 }
 
 // Draw `obj` at each of `matrices`, 16 numbers apiece, in one call.
@@ -778,8 +908,9 @@ function dispose(o) {
 }
 
 // `wire` holds the render ids of wireframe curves and points (geometric sets:
-// PMI lettering, sketches), drawn apart from the b-rep edges.
-function buildObjects(geom, wire) {
+// PMI lettering, sketches), drawn apart from the b-rep edges, and `tints` those of faces
+// and edges.
+function buildObjects(geom, wire, tints) {
   const segCount = d => Math.max(0, d.length / 3 - 1);
   const counts = [];
   const countOf = (b) => counts[b] ||= { seg: 0, fall: 0, pt: 0, vert: 0, tri: 0, place: 0 };
@@ -795,9 +926,9 @@ function buildObjects(geom, wire) {
   if (counts.length > 1 && !renderer.capabilities.isWebGL2) throw new Error('this browser has no WebGL 2');
   bodies = counts.map((n, b) => ({
     n, wide: b ? 8 : 6, // numbers to a segment
-    segs: b ? segmentArray(n.seg) : new Float32Array(n.seg * 6), colors: b ? null : new Float32Array(n.seg * 6),
+    segs: b ? segmentArray(n.seg) : new Float32Array(n.seg * 6), tints: b ? null : new Float32Array(n.seg),
     fall: b ? segmentArray(n.fall) : new Float32Array(n.fall * 6), dist: b ? null : new Float32Array(n.fall * 2),
-    // Normals as signed bytes, four to a vertex to keep them aligned.
+    // Normals as signed bytes, and the tint in a fourth.
     pts: new Float32Array(n.pt * 3), pos: new Float32Array(n.vert * 3), nor: new Int8Array(n.vert * 4), tri: new Uint32Array(n.tri * 3),
     matrices: b ? new Float32Array(n.place * 16) : new THREE.Matrix4().toArray(new Float32Array(16)),
     s: 0, f: 0, p: 0, v: 0, t: 0, at: 0, mesh: null, points: [],
@@ -805,12 +936,11 @@ function buildObjects(geom, wire) {
   eachGeom(geom, (id, kind, d, tri, k) => {
     const b = bodies[k];
     if (kind === KIND.line) {
-      const n = segCount(d), w = b.wide, isWire = wire.has(id);
+      const n = segCount(d), w = b.wide, tint = wire.has(id) ? WIRE : tints[id] || 0;
       for (let i = 0; i < n; i++) {
         const o = (b.s + i) * w;
         for (let c = 0; c < 3; c++) { b.segs[o + c] = d[i * 3 + c]; b.segs[o + w / 2 + c] = d[i * 3 + 3 + c]; }
-        if (k) b.segs[o + 3] = isWire ? 1 : 0;
-        else for (let c = 0; c < 6; c++) b.colors[o + c] = (isWire ? WIRE_RGB : EDGE_RGB)[c % 3];
+        if (k) b.segs[o + 3] = tint; else b.tints[b.s + i] = tint;
       }
       ranges.set(id, { type: 'line', body: k, start: b.s, count: n });
       b.s += n;
@@ -838,6 +968,7 @@ function buildObjects(geom, wire) {
           b.pos[b.v * 3 + c] = d[i + c];
           b.nor[b.v * 4 + c] = Math.round(d[i + 3 + c] * 127);
         }
+        b.nor[b.v * 4 + 3] = (tints[id] || 0) - 127;
       }
     } else if (kind === KIND.place) {
       const b = bodies[tri[0]];
@@ -865,7 +996,9 @@ function buildObjects(geom, wire) {
     if (b.n.tri) {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(b.pos, 3));
-      geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(b.nor, 4), 3, 0, true));
+      const nor = new THREE.InterleavedBuffer(b.nor, 4);
+      geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(nor, 3, 0, true));
+      geo.setAttribute('tint', new THREE.InterleavedBufferAttribute(nor, 1, 3, false));
       geo.setIndex(new THREE.BufferAttribute(b.tri, 1));
       b.mesh = new THREE.Mesh(geo, M.face);
       add(k ? atPlaces(b.mesh, b.matrices) : b.mesh, ORDER.face);
@@ -875,7 +1008,7 @@ function buildObjects(geom, wire) {
       else {
         const geo = new LineSegmentsGeometry();
         geo.setPositions(b.segs);
-        geo.setColors(b.colors);
+        geo.setAttribute('segmentTint', new THREE.InstancedBufferAttribute(b.tints, 1));
         geo.setIndex(EDGE_SEGMENT);
         add(new LineSegments2(geo, M.edges), ORDER.edges);
       }
@@ -1182,7 +1315,7 @@ function dimRest(on) {
   const k = on ? DIM : 1;
   M.edges.color.setScalar(k);
   M.fallback.color.setHex(0xff4444).multiplyScalar(k);
-  M.face.color.setHex(FACE).multiplyScalar(k);
+  M.face.color.setHex(LOOK.solid.value ? 0xffffff : FACE).multiplyScalar(k);
 }
 
 function clearHighlight() {
@@ -1539,7 +1672,7 @@ function show(out, geom, up) {
   HLMAP = out.hl || {};
   const wire = new Set((out.nodes || [])
     .filter((n) => n && (n.kind === 'Curve' || n.kind === 'Point')).map((n) => n.id));
-  lastFit = buildObjects(geom, wire);
+  lastFit = buildObjects(geom, wire, paint(out.nodes || [], out.groups || []));
   faceCount = out.faces || faceCount;
   showFaces();
   document.getElementById('cut').hidden = !out.short;

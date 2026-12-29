@@ -27,7 +27,8 @@ Try it on a sample file (NIST CTC 05, public domain):
 - **View menu:** the settings button at the view's top right switches to Z
   up (or add `&up=z` to a `?file=` address), to an orthographic view, sets
   how opaque the faces are, from solid to lines alone, or fits the model back
-  into the view. A face shows its edges only where its boundary or surface is faulty or
+  into the view. Solid faces take the colours the file gives them; see-through
+  ones are grey. A face shows its edges only where its boundary or surface is faulty or
   far too large, or its surface is an offset of a rare kind.
 
 ## Build

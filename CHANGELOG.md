@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one at hand has come.
 - **Opacity** in the view menu: a slider from solid faces through three
   see-through steps to lines alone. The choice is remembered.
+- Solid faces show the colours the file gives its parts and faces, with edges
+  lighter or darker than the face they bound, under light with highlights.
+  See-through faces stay grey.
 - The report lists what was kept although it breaks the STEP schema.
 
 ### Changed
