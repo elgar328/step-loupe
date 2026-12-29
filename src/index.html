@@ -592,18 +592,27 @@ camera.position.set(1, 1, 1);
 let aspect = 1;
 // The view is drawn only when something in it changed, so a large model at rest costs
 // nothing. Whatever changes the picture calls redraw(); all calls up to the next frame
-// make one drawing.
-let drawing = false;
-function redraw() {
+// make one drawing. While the view itself moves (`moving`), a large model is drawn in its
+// coarse form, and as it is once the view has rested for SETTLE ms.
+const SETTLE = 200;
+let drawing = false, coarse = false, settling = 0;
+function redraw(moving = false) {
+  coarse ||= moving;
   if (drawing) return;
   drawing = true;
   requestAnimationFrame(() => {
-    drawing = false;
+    const rough = coarse && showCoarse();
+    drawing = coarse = false;
+    clearTimeout(settling);
     light.position.copy(LIGHT_FROM).applyQuaternion(camera.quaternion);
     renderer.render(scene, camera);
+    if (rough) {
+      showWhole();
+      settling = setTimeout(() => redraw(), SETTLE);
+    }
   });
 }
-renderer.domElement.addEventListener('webglcontextrestored', redraw);
+renderer.domElement.addEventListener('webglcontextrestored', () => redraw());
 // Rebuilt by setUp() and setProjection(): OrbitControls fixes its orbit axis from
 // camera.up, and its camera, when it is constructed.
 let controls = orbit();
@@ -611,7 +620,7 @@ function orbit() {
   const made = new OrbitControls(camera, renderer.domElement), { update } = made;
   // Every move ends in update(). The `change` event will not do: it leaves out a zoom
   // that takes the camera less than a thousandth of a unit, much for a small part in metres.
-  made.update = (...args) => { redraw(); return update.apply(made, args); };
+  made.update = (...args) => { redraw(true); return update.apply(made, args); };
   return made;
 }
 let root = new THREE.Group();
@@ -622,26 +631,31 @@ const light = new THREE.DirectionalLight(0xffffff, 2.4);
 const LIGHT_FROM = new THREE.Vector3(-0.45, 0.7, 1); // in the camera's axes
 scene.add(light, new THREE.AmbientLight(0xffffff, 0.75));
 
-function resize() {
-  const w = view.clientWidth, h = view.clientHeight;
-  renderer.setSize(w, h, false);
+// `room` is a width to have at hand: a canvas of another size is slow to make, so while the
+// sidebar is dragged one as wide as the window stays, drawn on as far as it is in sight.
+function resize(room = 0) {
+  const w = view.clientWidth, h = view.clientHeight, wide = Math.max(w, room);
+  const size = renderer.getSize(new THREE.Vector2());
+  if (!room || size.x !== wide || size.y !== h) renderer.setSize(wide, h, false);
+  renderer.setViewport(0, 0, w, h);
+  renderer.domElement.style.setProperty('width', `${wide}px`, wide > w ? 'important' : '');
   aspect = w / h;
-  updateProjection();
+  updateProjection(true);
   // Line widths are in CSS pixels, the same at any device pixel ratio.
   // A placed material shares the values of the one it is made from.
   for (const m of [M.rim, M.edges, M.hiBack, M.hiLine, M.fallback]) m.resolution.set(w, h);
 }
-function updateProjection() {
+function updateProjection(moving) {
   persp.aspect = aspect; persp.updateProjectionMatrix();
   ortho.left = -ortho.top * aspect; ortho.right = ortho.top * aspect; ortho.updateProjectionMatrix();
   // The way from a pixel to the eye, (zw - pixel * xy, 1): worked out here, as handing the
   // shader each vertex's place would take memory for every triangle drawn.
   const y = camera === ortho ? 0 : Math.tan(persp.fov * Math.PI / 360), x = y * aspect;
-  const { width, height } = renderer.domElement;
+  const { z: width, w: height } = renderer.getCurrentViewport(new THREE.Vector4());
   LOOK.eye.value.set(2 * x / width, 2 * y / height, x, y);
-  redraw();
+  redraw(moving);
 }
-window.addEventListener('resize', resize);
+window.addEventListener('resize', () => resize());
 
 // ---- the sidebar's width, dragged by its edge ----
 const SIDE_KEY = 'step-loupe-side'; // read by the script beside #side
@@ -660,10 +674,12 @@ const SIDE_KEY = 'step-loupe-side'; // read by the script beside #side
     if (!edge.hasPointerCapture(e.pointerId)) return;
     moved = true;
     side.style.setProperty('--side', `${Math.max(1, e.clientX + grip)}px`); // the style sheet has the limits
-    resize();
+    resize(window.innerWidth);
   });
   edge.addEventListener('lostpointercapture', () => {
-    if (moved) store(SIDE_KEY, side.offsetWidth);
+    if (!moved) return;
+    store(SIDE_KEY, side.offsetWidth);
+    resize();
   });
 }
 
@@ -1028,7 +1044,7 @@ function buildObjects(geom, wire, tints) {
     pts: new Float32Array(n.pt * 3), pos: new Float32Array(n.vert * 3), nor: new Int8Array(n.vert * 4), tri: new Uint32Array(n.tri * 3),
     matrices: b ? new Float32Array(n.place * 16) : new THREE.Matrix4().toArray(new Float32Array(16)),
     // Wireframe curves come after the edges, so that their rims can be drawn alone.
-    s: 0, w: n.seg - n.wire, f: 0, p: 0, v: 0, t: 0, at: 0, mesh: null, rim: null, points: [],
+    s: 0, w: n.seg - n.wire, f: 0, p: 0, v: 0, t: 0, at: 0, mesh: null, lines: null, rim: null, points: [], blocks: null,
   }));
   eachGeom(geom, (id, kind, d, tri, k) => {
     const b = bodies[k];
@@ -1092,27 +1108,20 @@ function buildObjects(geom, wire, tints) {
       root.add(obj);
     };
     if (b.n.tri) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(b.pos, 3));
-      const nor = new THREE.InterleavedBuffer(b.nor, 4);
-      geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(nor, 3, 0, true));
-      geo.setAttribute('tint', new THREE.InterleavedBufferAttribute(nor, 1, 3, false));
-      geo.setIndex(new THREE.BufferAttribute(b.tri, 1));
-      b.mesh = new THREE.Mesh(geo, M.face);
+      b.mesh = new THREE.Mesh(faceGeometry(b.pos, b.nor, b.tri), M.face);
       add(k ? atPlaces(b.mesh, b.matrices) : b.mesh, ORDER.face);
     }
     if (b.n.seg) {
       const edges = b.n.seg - b.n.wire;
       if (k) {
-        const lines = placedLines(b.segs, b.n.seg, M.edges, b.matrices);
-        add(lines, ORDER.edges);
-        if (b.n.wire) b.rim = linesFrom(lines.userData.texture, edges, b.n.wire, M.rim, b.matrices);
+        b.lines = placedLines(b.segs, b.n.seg, M.edges, b.matrices);
+        if (b.n.wire) b.rim = linesFrom(b.lines.userData.texture, edges, b.n.wire, M.rim, b.matrices);
       } else {
         const geo = new LineSegmentsGeometry();
         geo.setPositions(b.segs);
-        geo.setAttribute('segmentTint', new THREE.InstancedBufferAttribute(b.tints, 1));
+        geo.setAttribute('segmentTint', new THREE.InterleavedBufferAttribute(new THREE.InstancedInterleavedBuffer(b.tints, 1, 1), 1, 0));
         geo.setIndex(EDGE_SEGMENT);
-        add(new LineSegments2(geo, M.edges), ORDER.edges);
+        b.lines = new LineSegments2(geo, M.edges);
         if (b.n.wire) {
           // The same buffer, from the first wireframe curve on.
           const rim = new LineSegmentsGeometry(), { data } = geo.getAttribute('instanceStart');
@@ -1123,6 +1132,7 @@ function buildObjects(geom, wire, tints) {
           b.rim = new LineSegments2(rim, M.rim);
         }
       }
+      add(b.lines, ORDER.edges);
       if (b.rim) add(b.rim, ORDER.rim);
     }
     if (b.n.fall) {
@@ -1146,6 +1156,15 @@ function buildObjects(geom, wire, tints) {
   const axes = [0, 1, 2].map((i) => new THREE.Vector3().setComponent(i, 1));
   const max = reach(axes), min = reach(axes.map((a) => a.clone().negate()));
   return new THREE.Box3(new THREE.Vector3(...min.map((x) => -x)), new THREE.Vector3(...max));
+}
+
+function faceGeometry(pos, nor, tri) {
+  const geo = new THREE.BufferGeometry(), four = new THREE.InterleavedBuffer(nor, 4);
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.InterleavedBufferAttribute(four, 3, 0, true));
+  geo.setAttribute('tint', new THREE.InterleavedBufferAttribute(four, 1, 3, false));
+  geo.setIndex(new THREE.BufferAttribute(tri, 1));
+  return geo;
 }
 
 // The box round one body's points, in its own frame: [min, max].
@@ -1187,6 +1206,370 @@ function reach(dirs) {
     }
   }
   return most;
+}
+
+// ---- the coarse form of a large model ----
+// What a frame takes goes by the triangles in it, hardly by its pixels, and a repeated part
+// of half a million is often a finger wide on screen. So what is much to draw also gets
+// coarser levels, each half as fine as the one before: a block's diagonal over N is the size
+// of a cell, and what lies within one cell becomes one. A block is a repeated part, or a run
+// of the faces or of the edges that stand once. While the view moves, each is drawn at each
+// of its places at the coarsest level whose cells stay within so many pixels of the screen,
+// and not at all out of sight.
+const HEAVY = 5e6;       // triangles a frame, from which a model gets levels
+const HEAVY_BODY = 2e4;  // and those of one body at all its places
+const FINEST = 2048, COARSEST = 32;
+const WORTH = 0.75;      // a level is kept if it has less than this of the one before
+const CELL_PX = [1, 1.5, 2]; // CSS pixels: the first that leaves no more than ENOUGH
+const ENOUGH = 12e6;     // triangles a frame
+const BLOCK_COST = [1.5e4, 1e5]; // a run ends where its box would grow, or in any case
+
+// The triangles to draw of a body at one place, two to a segment.
+const cost = (tris, segs) => tris + 2 * segs;
+
+// Goes on once the model is on screen, a little at a time, and stops when `bodies` are no
+// longer those shown. A model without its levels, or some of them, is drawn whole.
+function buildLevels() {
+  const mine = bodies, work = levels();
+  const go = () => {
+    if (bodies !== mine) return;
+    const from = performance.now();
+    try {
+      while (performance.now() - from < 10) {
+        if (!work.next().done) continue;
+        redraw(true); // sends what this view needs to the graphics card before the first move
+        return;
+      }
+    } catch (e) { // too little memory, say
+      console.warn('no coarse levels:', e);
+      return;
+    }
+    setTimeout(go);
+  };
+  setTimeout(go);
+}
+function* levels() {
+  const placed = (b) => cost(b.n.tri, b.n.seg) * b.matrices.length / 16;
+  if (!renderer.capabilities.isWebGL2 || bodies.reduce((sum, b) => sum + placed(b), 0) < HEAVY) return;
+  const heavy = bodies.map((b) => placed(b) >= HEAVY_BODY);
+  const edges = bodies.map(() => []), faces = []; // as runs [start, count]: of each body, of the first
+  for (const { body, type, start, count } of ranges.values()) {
+    const { n } = bodies[body];
+    if (!heavy[body] || !count) continue;
+    if (type === 'line' && start < n.seg - n.wire) edges[body].push([start, count]);
+    else if (type === 'face' && !body) faces.push([start, count]);
+  }
+  const most = Math.max(...bodies.map((b, k) => (heavy[k] ? b.n.vert : 0)));
+  const scratch = Array.from({ length: 5 }, () => new Uint32Array(most));
+  for (const [k, b] of bodies.entries()) {
+    if (!heavy[k]) continue;
+    const merge = merger(b, scratch), wires = b.n.seg - b.n.wire, blocks = [];
+    // three.js sorts by its centre: with the body's own for all, see-through faces are drawn
+    // in the same order as in the whole form, and blend the same.
+    const ball = new THREE.Sphere();
+    if (b.mesh) {
+      if (!b.mesh.geometry.boundingSphere) b.mesh.geometry.computeBoundingSphere();
+      ball.copy(b.mesh.geometry.boundingSphere);
+    }
+    // A run of the body's own triangles.
+    const facesOf = (at, start, count) => {
+      const geo = new THREE.BufferGeometry(), all = b.mesh.geometry;
+      for (const a of ['position', 'normal', 'tint']) geo.setAttribute(a, all.getAttribute(a));
+      geo.setIndex(all.index);
+      geo.setDrawRange(start * 3, count * 3);
+      return atPlaces(new THREE.Mesh(geo, M.face), at);
+    };
+    // `whole` makes the block's objects as they are, for its places in the array given.
+    const block = ([lo, hi], tri, line, wire, whole) => {
+      const diagonal = Math.hypot(...hi.map((x, c) => x - lo[c])), list = [];
+      const centre = hi.map((x, c) => (x + lo[c]) / 2), radius = diagonal / 2;
+      const level = (cell, tris, segs, make) => {
+        const at = new THREE.InstancedBufferAttribute(new Float32Array(b.matrices.length), 16).setUsage(THREE.DynamicDrawUsage);
+        const objs = make(at.array).filter(Boolean);
+        for (const o of objs) {
+          o.renderOrder = o.material === M.face ? ORDER.face : ORDER.edges;
+          if (o.isInstancedMesh) o.instanceMatrix = at;
+          o.frustumCulled = o.visible = false;
+          o.geometry.boundingSphere = ball;
+          root.add(o);
+        }
+        list.push({ cell, tris: [cost(0, segs), cost(tris, segs)], objs, at, n: 0 }); // without the faces, and with them
+      };
+      const all = line.ends.length / 8 + wire;
+      let last = cost(tri.length / 3, all);
+      level(0, tri.length / 3, all, whole);
+      for (let n = FINEST; n >= COARSEST && diagonal > 0; n /= 2) {
+        const cell = diagonal / n;
+        tri = merge(tri, lo, cell);
+        line = mergeLines(line, lo, cell);
+        const segs = line.ends.length / 8 + wire, now = cost(tri.length / 3, segs);
+        if (now > last * WORTH) continue;
+        last = now;
+        level(cell, tri.length / 3, segs, (at) => {
+          let lines = null;
+          if (segs) {
+            const ends = segmentArray(segs);
+            ends.set(line.ends);
+            copyEnds(b, wires, wire, ends, line.ends.length); // wireframe curves stay whole
+            lines = placedLines(ends, segs, M.edges, at);
+          }
+          return [tri.length ? atPlaces(new THREE.Mesh(faceGeometry(...merge.corners(tri)), M.face), at) : null, lines];
+        });
+      }
+      blocks.push({ list, centre, radius });
+    };
+    const none = { ends: new Float32Array(0), runs: [] };
+    if (k) {
+      block(b.corners, b.tri, edgesOf(b, edges[k]), b.n.wire, (at) => [b.mesh && facesOf(at, 0, b.n.tri),
+        b.lines && linesFrom(b.lines.userData.texture, 0, b.n.seg, M.edges, at)]);
+      b.blocks = blocks;
+      yield;
+      continue;
+    }
+    for (const { start, count, box } of blocksOf(faces, 1, (i, c, e) => b.pos[b.tri[i * 3 + e] * 3 + c], 3)) {
+      block(box, b.tri.subarray(start * 3, (start + count) * 3), none, 0, (at) => [facesOf(at, start, count)]);
+      yield;
+    }
+    const linesOf = (start, count) => {
+      const geo = new LineSegmentsGeometry(), from = b.lines.geometry;
+      for (const [name, at, size] of [['instanceStart', 0, 3], ['instanceEnd', 3, 3], ['segmentTint', 0, 1]]) {
+        const { data } = from.getAttribute(name);
+        geo.setAttribute(name, new THREE.InterleavedBufferAttribute(data, size, start * data.stride + at));
+      }
+      geo.setIndex(EDGE_SEGMENT);
+      geo.instanceCount = count;
+      return new LineSegments2(geo, M.edges);
+    };
+    for (const { runs, start, count, box } of blocksOf(edges[0], 2, (i, c, e) => b.segs[i * 6 + e * 3 + c], 2)) {
+      block(box, new Uint32Array(0), edgesOf(b, runs), 0, () => [linesOf(start, count)]);
+      yield;
+    }
+    if (b.n.wire) block(b.corners, new Uint32Array(0), none, b.n.wire, () => [linesOf(wires, b.n.wire)]);
+    b.blocks = blocks;
+    yield;
+  }
+}
+
+// Cut `runs`, which follow one another, into blocks that lie close: { runs, start, count,
+// box }. `at(i, c, e)` is coordinate `c` of corner `e` of the `ends` that thing `i` has, and
+// `each` what one costs.
+function blocksOf(runs, each, at, ends) {
+  const out = [], size = ([lo, hi]) => Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+  let now = null;
+  for (const run of runs) {
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = run[0]; i < run[0] + run[1]; i++) {
+      for (let e = 0; e < ends; e++) for (let c = 0; c < 3; c++) { const x = at(i, c, e); if (x < lo[c]) lo[c] = x; if (x > hi[c]) hi[c] = x; }
+    }
+    if (now) {
+      const box = [now.box[0].map((x, c) => Math.min(x, lo[c])), now.box[1].map((x, c) => Math.max(x, hi[c]))];
+      const much = now.count * each;
+      if (run[0] === now.start + now.count && much < BLOCK_COST[1] && (much < BLOCK_COST[0] || size(box) < size(now.box) * 1.2)) {
+        now.runs.push(run); now.count += run[1]; now.box = box;
+        continue;
+      }
+    }
+    out.push(now = { runs: [run], start: run[0], count: run[1], box: [lo, hi] });
+  }
+  return out;
+}
+
+// Returns a function that thins the triangles `tri` of a body to cells of size `cell` from
+// `lo` on: all corners in a cell that face about the same way, in one colour, become the
+// first of them, and a triangle with two corners in one cell goes. Cells of a level lie whole
+// within those of the next. Its `corners` gives what it returned last with corners of its
+// own, [pos, nor, tri]: all in one cell stand at the same point, so nothing gapes.
+// `scratch` is five arrays with a number for each corner: the first two hold vertex numbers
+// from 1 on, the next two the cell (x and y; z's 13 bits and the normal's), and the last is
+// all zeros between calls.
+function merger({ pos, nor }, [first, point, xy, zn, number]) {
+  const n = pos.length / 3;
+  const facing = (x) => (x > 42 ? 2 : x < -42 ? 0 : 1);
+  const merge = (tri, lo, cell) => {
+    const size = 2 ** Math.ceil(Math.log2(Math.max(16, Math.min(n, tri.length) * 1.5)));
+    const table = new Uint32Array(size), points = new Uint32Array(size), out = new Uint32Array(tri.length);
+    let low = n, high = 0; // the corners in use: a block has few of the body's
+    for (let i = 0; i < tri.length; i++) { const v = tri[i]; if (v < low) low = v; if (v > high) high = v; }
+    first.fill(0, low, high + 1);
+    const firstOf = (v) => {
+      if (first[v]) return;
+      const p = v * 3, q = v * 4;
+      const a = xy[v] = Math.floor((pos[p] - lo[0]) / cell) + Math.floor((pos[p + 1] - lo[1]) / cell) * 8192;
+      const z = Math.floor((pos[p + 2] - lo[2]) / cell);
+      const b = zn[v] = z + (facing(nor[q]) + 3 * facing(nor[q + 1]) + 9 * facing(nor[q + 2])) * 8192;
+      for (let s = hashOf(a, b); ; s++) {
+        const w = table[s &= size - 1];
+        if (!w) { table[s] = first[v] = v + 1; break; }
+        if (xy[w - 1] === a && zn[w - 1] === b && nor[w * 4 - 1] === nor[q + 3]) { first[v] = w; return; }
+      }
+      for (let s = hashOf(a, z); ; s++) {
+        const w = points[s &= size - 1];
+        if (!w) { points[s] = point[v] = v + 1; return; }
+        if (xy[w - 1] === a && (zn[w - 1] & 8191) === z) { point[v] = w; return; }
+      }
+    };
+    const together = (v, w) => xy[v] === xy[w] && ((zn[v] ^ zn[w]) & 8191) === 0;
+    let at = 0;
+    for (let i = 0; i < tri.length; i += 3) {
+      const a = tri[i], b = tri[i + 1], c = tri[i + 2];
+      firstOf(a); firstOf(b); firstOf(c);
+      if (together(a, b) || together(b, c) || together(c, a)) continue;
+      out[at++] = first[a] - 1; out[at++] = first[b] - 1; out[at++] = first[c] - 1;
+    }
+    return out.slice(0, at);
+  };
+  merge.corners = (tri) => {
+    const used = new Uint32Array(tri.length), out = new Uint32Array(tri.length);
+    let many = 0;
+    for (let i = 0; i < tri.length; i++) {
+      const v = tri[i];
+      if (!number[v]) { used[many++] = v; number[v] = many; }
+      out[i] = number[v] - 1;
+    }
+    const p = new Float32Array(many * 3), q = new Int8Array(many * 4);
+    for (let i = 0; i < many; i++) {
+      const v = used[i], from = (point[v] - 1) * 3;
+      number[v] = 0;
+      for (let c = 0; c < 3; c++) p[i * 3 + c] = pos[from + c];
+      for (let c = 0; c < 4; c++) q[i * 4 + c] = nor[v * 4 + c];
+    }
+    return [p, q, out];
+  };
+  return merge;
+}
+function hashOf(a, b) {
+  const h = Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca6b);
+  return (h ^ (h >>> 15)) >>> 0;
+}
+
+// Copy `n` segments of a body from `start` on to `out` at `at`, in the form of segmentArray.
+function copyEnds(body, start, n, out, at) {
+  const { segs, wide, tints } = body;
+  for (let i = start; i < start + n; i++, at += 8) {
+    const o = i * wide;
+    for (let c = 0; c < 3; c++) { out[at + c] = segs[o + c]; out[at + 4 + c] = segs[o + wide / 2 + c]; }
+    out[at + 3] = tints ? tints[i] : segs[o + 3];
+  }
+}
+// A body's edges: { ends, runs }, the segments of each edge in a run [start, count].
+function edgesOf(body, runs) {
+  const total = runs.reduce((sum, r) => sum + r[1], 0), ends = new Float32Array(total * 8);
+  let at = 0;
+  return { ends, runs: runs.map(([start, n]) => {
+    copyEnds(body, start, n, ends, at * 8);
+    at += n;
+    return [at - n, n];
+  }) };
+}
+// The same with fewer segments: each stands for as many as stay within half a cell of it,
+// and of short ones from the same cell to the same cell one is left. (They are known by a
+// hash alone: now and then a wrong one goes, a pixel long.)
+const SPAN = 32; // segments, at most
+function mergeLines({ ends, runs }, lo, cell) {
+  const out = new Float32Array(ends.length), kept = [], near = (cell / 2) ** 2;
+  const size = 2 ** Math.ceil(Math.log2(Math.max(16, ends.length / 8 * 1.5))), table = new Uint32Array(size);
+  const cellOf = (o) => hashOf(Math.floor((ends[o] - lo[0]) / cell) + Math.floor((ends[o + 1] - lo[1]) / cell) * 8192,
+    Math.floor((ends[o + 2] - lo[2]) / cell));
+  const seen = (a, b) => {
+    const key = hashOf(a, b) || 1;
+    for (let s = key; ; s++) {
+      s &= size - 1;
+      if (!table[s]) { table[s] = key; return false; }
+      if (table[s] === key) return true;
+    }
+  };
+  // Do the ends of the segments from `i` up to `j` lie close to the line from the start of
+  // `i` to the end of `j`?
+  const straight = (i, j) => {
+    const a = i * 8, b = j * 8 + 4, x = ends[b] - ends[a], y = ends[b + 1] - ends[a + 1], z = ends[b + 2] - ends[a + 2];
+    const long = x * x + y * y + z * z;
+    for (let k = i; k < j; k++) {
+      const o = k * 8 + 4, u = ends[o] - ends[a], v = ends[o + 1] - ends[a + 1], w = ends[o + 2] - ends[a + 2];
+      const t = long ? Math.min(1, Math.max(0, (u * x + v * y + w * z) / long)) : 0;
+      if ((u - t * x) ** 2 + (v - t * y) ** 2 + (w - t * z) ** 2 > near) return false;
+    }
+    return true;
+  };
+  let at = 0;
+  for (const [start, n] of runs) {
+    const from = at;
+    for (let i = start; i < start + n;) {
+      let j = i;
+      while (j + 1 < start + n && j + 1 - i < SPAN && straight(i, j + 1)) j++;
+      const a = i * 8, b = j * 8 + 4;
+      i = j + 1;
+      const long = (ends[b] - ends[a]) ** 2 + (ends[b + 1] - ends[a + 1]) ** 2 + (ends[b + 2] - ends[a + 2]) ** 2;
+      if (long < 4 * cell * cell && seen(cellOf(a), cellOf(b))) continue;
+      for (let c = 0; c < 4; c++) { out[at * 8 + c] = ends[a + c]; out[at * 8 + 4 + c] = ends[b + c]; }
+      at++;
+    }
+    if (at > from) kept.push([from, at - from]);
+  }
+  return { ends: out.slice(0, at * 8), runs: kept };
+}
+
+// Give every place of every block the level it needs for cells of `px` CSS pixels at most.
+// Returns how many triangles that takes.
+const FRUSTUM = new THREE.Frustum(), BALL = new THREE.Sphere(), PLACE = new THREE.Matrix4();
+function pickLevels(px) {
+  let tris = 0;
+  const filled = OPACITY[opacityStop][0] > 0 ? 1 : 0;
+  // CSS pixels to a unit of length: at a distance of 1, or in the orthographic view at any.
+  const scale = view.clientHeight / 2 * (camera === ortho ? ortho.zoom / ortho.top : 1 / Math.tan(persp.fov * Math.PI / 360));
+  for (const { blocks, matrices } of bodies) {
+    for (const { list, centre, radius } of blocks || []) {
+      for (const l of list) l.n = 0;
+      for (let o = 0; o < matrices.length; o += 16) {
+        PLACE.fromArray(matrices, o);
+        const grown = PLACE.getMaxScaleOnAxis();
+        BALL.center.fromArray(centre).applyMatrix4(PLACE);
+        BALL.radius = radius * grown;
+        if (!FRUSTUM.intersectsSphere(BALL)) continue;
+        const near = camera === ortho ? 1 : Math.max(camera.near, BALL.center.distanceTo(camera.position) - BALL.radius);
+        const most = px * near / (scale * grown);
+        let i = list.length - 1;
+        while (list[i].cell > most) i--;
+        const l = list[i];
+        for (let c = 0; c < 16; c++) l.at.array[l.n * 16 + c] = matrices[o + c];
+        l.n++;
+        tris += l.tris[filled];
+      }
+    }
+  }
+  return tris;
+}
+// Put the blocks in the bodies' place for one drawing. Returns whether there are any.
+function showCoarse() {
+  if (!bodies.some((b) => b.blocks)) return false;
+  camera.updateMatrixWorld();
+  FRUSTUM.setFromProjectionMatrix(PLACE.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+  for (const px of CELL_PX) if (pickLevels(px) <= ENOUGH) break;
+  for (const b of bodies) {
+    if (!b.blocks) continue;
+    b.shown = b.mesh?.visible;
+    if (b.mesh) b.mesh.visible = false;
+    if (b.lines) b.lines.visible = false;
+    for (const { list } of b.blocks) {
+      for (const { objs, at, n } of list) {
+        at.clearUpdateRanges();
+        at.addUpdateRange(0, n * 16);
+        at.needsUpdate = true;
+        for (const obj of objs) {
+          if (obj.isInstancedMesh) obj.count = n;
+          obj.visible = n > 0 && (obj.material !== M.face || b.shown);
+        }
+      }
+    }
+  }
+  return true;
+}
+function showWhole() {
+  for (const { blocks, shown, mesh, lines } of bodies) {
+    if (!blocks) continue;
+    for (const { list } of blocks) for (const { objs } of list) for (const obj of objs) obj.visible = false;
+    if (mesh) mesh.visible = shown;
+    if (lines) lines.visible = true;
+  }
 }
 
 // ---- up axis ----
@@ -1808,6 +2191,7 @@ function show(out, geom, up) {
   setUp(up);
   document.getElementById('tree').appendChild(buildTree(linkTree(out)));
   setDrop('none');
+  buildLevels();
 }
 
 // ---- file input + drag/drop (both paths sync the displayed filename) ----
