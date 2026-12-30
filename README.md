@@ -26,7 +26,7 @@ Try it on a sample file (NIST CTC 05, public domain):
   allow CORS).
 - **Select:** click a vertex, an edge or a face in the view, or any row of the
   tree. Click the same spot again for its solid, then for the parts that hold it;
-  click beside the model for nothing.
+  click beside the model for nothing. What the mouse is over lights up first.
 - **Hide and show:** the eye at the right of a row in the tree hides that part,
   or shows it again. A right click on the row (on a touch screen, a long press)
   shows it alone, or everything.

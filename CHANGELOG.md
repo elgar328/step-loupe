@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tree. Another click on the same one takes the solid it belongs to, then the
   parts that hold the solid. A click beside the model selects nothing. This
   needs WebGL 2.
+- What the mouse is over in the view lights up, so a click takes no guessing; in a
+  very large model once the mouse rests.
 
 ### Changed
 

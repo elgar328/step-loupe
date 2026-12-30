@@ -680,7 +680,7 @@ function resize(room = 0) {
   updateProjection(true);
   // Line widths are in CSS pixels, the same at any device pixel ratio.
   // A placed material shares the values of the one it is made from.
-  for (const m of [M.rim, M.edges, M.hiBack, M.hiLine, M.fallback]) m.resolution.set(w, h);
+  for (const m of [M.rim, M.edges, M.hiBack, M.hiLine, M.overLine, M.fallback]) m.resolution.set(w, h);
 }
 function updateProjection(moving) {
   persp.aspect = aspect; persp.updateProjectionMatrix();
@@ -722,6 +722,7 @@ const SIDE_KEY = 'step-loupe-side'; // read by the script beside #side
 
 // ---- materials ----
 const HI = 0x45c2ff; // highlight
+const OVER = 0x58c8ff; // what the mouse is over
 const FACE = 0x8d99ab, HI_FACE = 0x2f86bd;
 const M = {
   // Faces lie behind the lines on them: each layer is pushed back further than the
@@ -743,6 +744,10 @@ const M = {
   hiBack: new LineMaterial({ color: 0x2a6f94, linewidth: 1.7, depthTest: false, depthWrite: false }),
   hiLine: new LineMaterial({ color: HI, linewidth: 1.7 }),
   fallback: new LineMaterial({ color: 0xff4444, linewidth: 3, dashed: true, dashSize: 0.5, gapSize: 0.3 }),
+  // What the mouse is over, on top of all that is lit.
+  overFace: new THREE.MeshBasicMaterial({ color: OVER, transparent: true, opacity: 0.5, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: 1.5, polygonOffsetUnits: 1.5 }),
+  overLine: new LineMaterial({ color: OVER, linewidth: 3, transparent: true }),
+  overPt: new THREE.PointsMaterial({ color: OVER, size: 8, sizeAttenuation: false, transparent: true, depthTest: false }),
   pt: new THREE.PointsMaterial({ color: 0x888888, size: 4, sizeAttenuation: false }),
   hiPt: new THREE.PointsMaterial({ color: HI, size: 7, sizeAttenuation: false }),
   mesh: new THREE.MeshNormalMaterial({ transparent: true, opacity: 0.4, side: THREE.DoubleSide }),
@@ -824,7 +829,7 @@ for (const m of [M.face, M.hiFace, M.hiOnly]) {
 // large model some three times faster. What cuts the ends round must go with them: it would
 // eat into the corners.
 const SEGMENT = [0, 2, 1, 2, 3, 1, 2, 4, 3, 4, 5, 3, 4, 6, 5, 6, 7, 5], EDGE_SEGMENT = SEGMENT.slice(6, 12);
-const PLAIN = [M.edges, M.hiBack, M.hiLine];
+const PLAIN = [M.edges, M.hiBack, M.hiLine, M.overLine];
 for (const m of PLAIN) m.fragmentShader = swapped(m.fragmentShader, 'if ( len2 > 1.0 ) discard;', '');
 function swapped(shader, from, to) {
   if (!shader.includes(from)) throw new Error(`the shader has no "${from}"`);
@@ -838,7 +843,7 @@ function swapped(shader, from, to) {
 // An end's fourth value is its dash distance, or for an edge its tint.
 const PLACED = new Map();
 const cornersOf = (material) => (PLAIN.includes(material) ? EDGE_SEGMENT : SEGMENT);
-for (const k of ['rim', 'edges', 'hiBack', 'hiLine', 'fallback']) {
+for (const k of ['rim', 'edges', 'hiBack', 'hiLine', 'overLine', 'fallback']) {
   const m = M[k].clone();
   // Values set on the one hold for the other.
   m.uniforms = { ...M[k].uniforms, segments: { value: null } };
@@ -872,7 +877,7 @@ resize(); // now that M exists, size renderer + line-material resolution
 // Draw order: faces, then the lines on them: rims, edges, highlighted edges (hidden, then
 // in sight), fallback edges, vertices, highlighted vertices — vertex dots stay
 // visible on highlighted edges.
-const ORDER = { face: -2, hiFace: -1, hiOnly: -1, rim: -0.5, edges: 0, hiBack: 0.5, hiLine: 1, fallback: 2, pt: 3, hiPt: 4 };
+const ORDER = { face: -2, hiFace: -1, hiOnly: -1, rim: -0.5, edges: 0, hiBack: 0.5, hiLine: 1, fallback: 2, pt: 3, hiPt: 4, overFace: 1.5, overLine: 4.5, overPt: 5 };
 
 // ---- state ----
 let HLMAP = {};         // node id -> extra render ids to highlight (features/PMI)
@@ -908,7 +913,7 @@ function storedStop() {
 let hiNode = null, hiPlace = null, hiObjs = [], hiMeshes = [];
 
 function clearScene() {
-  clearHighlight(); pressed = null; dropPicks(); lastPick = null; // first: they share buffers with what goes next
+  clearHighlight(); endPress(); dropPicks(); lastPick = null; // first: they share buffers with what goes next
   for (const b of bodies) dropCuts(b);
   scene.remove(root);
   root.traverse(dispose);
@@ -1194,7 +1199,7 @@ function setHidden(rows, hide, only = false) {
     touched.add(bodies[at.body]);
   }
   const lit = [hiNode, hiPlace];
-  clearHighlight(); dropPicks();
+  clearHighlight(); endLook(); dropPicks();
   for (const b of touched) cutBody(b);
   shownBox = bodies.some((b) => b.cut) ? null : modelBox;
   document.getElementById('vm-fit').disabled = bodies.every((b) => !b.cuts.length && b.at.every((_, i) => b.cut?.[i]));
@@ -2637,6 +2642,7 @@ function bringInSight(row) {
 let lastPick = null; // { leaf, place, steps, at, row }
 function clickAt(x, y) {
   const hit = pickAt(x, y);
+  clearOver();
   if (!hit) { lastPick = null; deselect(); return; }
   const leaf = hit.way.at(-1);
   if (lastPick?.leaf === leaf && lastPick.place === hit.place && lastPick.row === selRow) lastPick.at = (lastPick.at + 1) % lastPick.steps.length;
@@ -2655,10 +2661,45 @@ function selectWay(rows) {
   bringInSight(row);
 }
 
+// What the mouse is over lights up on top of what is selected, in a colour of its own.
+let overObjs = [], over = null;
+function clearOver() {
+  if (!over) return;
+  for (const o of overObjs) drop(o);
+  overObjs = []; over = null;
+  redraw();
+}
+function lightOver(hit) {
+  const leaf = hit?.way.at(-1);
+  if (over && hit && over.leaf === leaf && over.place === hit.place) return;
+  clearOver();
+  // Nothing on what was clicked last: the selection shows there.
+  if (!hit || (lastPick?.leaf === leaf && lastPick.place === hit.place && lastPick.row === selRow)) return;
+  const r = ranges.get(leaf.id);
+  // A dashed edge keeps its look when selected as well, and a mesh is a thing whole.
+  if (r.type === 'mesh' || r.fallback) return;
+  over = { leaf, place: hit.place };
+  const b = bodies[hit.place.body], at = b === bodies[0] ? null : placesOf(b, [hit.place.at]);
+  const put = (o, k) => { o.renderOrder = ORDER[k]; overObjs.push(o); root.add(o); };
+  if (r.type === 'face') put(facesOf(b, [r.start, r.count], M.overFace, at), 'overFace');
+  else if (r.type === 'line') put(segsOf(b, [r.start, r.count], M.overLine, at), 'overLine');
+  else if (r.type === 'point') {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(b.pts.slice(r.start * 3, r.start * 3 + 3), 3));
+    const o = new THREE.Points(geo, M.overPt);
+    put(at ? atPlaces(o, at) : o, 'overPt');
+  }
+  redraw();
+}
 const canvas = renderer.domElement;
 const onCanvas = (e, fn) => { const { left, top } = canvas.getBoundingClientRect(); fn(e.clientX - left, e.clientY - top); };
 const TAP = 4, TAP_TOUCH = 10; // CSS pixels a press may move and still be a click
+const REST = 80; // ms: on a large model a drawing takes a while, so there the mouse has to rest first
 let pressed = null; // what a click may come of: { id, x, y, far }
+let lookAt = null;  // where the mouse was last
+let looking = 0;    // the timer of the look for what the mouse is over
+function endLook() { clearTimeout(looking); looking = 0; clearOver(); }
+function endPress() { pressed = null; endLook(); }
 // Once moved too far it is a drag, wherever it ends.
 function stillPressed(e) {
   if (pressed && Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) > pressed.far) pressed = null;
@@ -2666,7 +2707,7 @@ function stillPressed(e) {
 }
 canvas.addEventListener('pointerdown', (e) => {
   const again = !e.isPrimary; // a second finger
-  pressed = null;
+  endPress();
   // A press that closes a menu does no more than that, and one with a key moves the view.
   if (again || dismissed || !renderer.capabilities.isWebGL2 || !document.getElementById('vm-panel').hidden) return;
   if (e.button || e.ctrlKey || e.metaKey || e.shiftKey) return;
@@ -2674,14 +2715,25 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 canvas.addEventListener('pointermove', (e) => {
   if (pressed?.id === e.pointerId) stillPressed(e);
+  if (e.pointerType !== 'mouse' || e.buttons) return;
+  const big = bodies.some((b) => b.blocks);
+  if (looking && !big) return void (lookAt = e);
+  clearTimeout(looking); lookAt = e;
+  looking = setTimeout(() => {
+    looking = 0;
+    if (!held && rowMenu.hidden && document.getElementById('vm-panel').hidden) onCanvas(lookAt, (x, y) => lightOver(pickAt(x, y)));
+  }, big ? REST : 0);
 });
 canvas.addEventListener('click', (e) => {
   if (!stillPressed(e)) return;
   pressed = null;
   onCanvas(e, clickAt);
 });
-canvas.addEventListener('pointercancel', () => { pressed = null; });
+canvas.addEventListener('pointercancel', endPress);
+canvas.addEventListener('pointerleave', endLook);
+canvas.addEventListener('wheel', endLook, { passive: true });
 canvas.addEventListener('webglcontextlost', dropPicks);
+window.addEventListener('resize', endLook);
 
 // ---- the menu of a row ----
 // By a right click, the keyboard, or a finger held on the row, as Safari on iOS tells a
