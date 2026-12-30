@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   right edge of their row in the tree, each place of a repeated part on its own.
   A parent marks that some of what it holds is hidden. Hidden things are left out
   of **Fit to view**. Opening a file shows everything.
+- A right click on a row of the tree, or a finger held on it, offers **Show only
+  this** and **Show all**.
 
 ### Changed
 

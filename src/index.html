@@ -143,7 +143,7 @@
     position: absolute; top: 10px; right: 10px;
     display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
   }
-  #vm-btn, #vm-panel {
+  #vm-btn, #vm-panel, #row-menu {
     border: 1px solid var(--float-line); box-shadow: 0 8px 24px #0008;
     backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
   }
@@ -211,6 +211,12 @@
   .vm-act:disabled { color: var(--faint); cursor: default; }
   .vm-act:disabled svg { color: var(--faint); }
   #vm-panel hr { border: 0; border-top: 1px solid var(--menu-line); margin: 5px -6px; }
+  /* the menu of a row of the tree */
+  #row-menu {
+    position: fixed; z-index: 1; padding: 4px; min-width: 150px;
+    background: var(--menu); border-radius: 10px;
+  }
+  #row-menu .vm-act { width: 100%; min-height: 30px; }
   .vm-about { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px 2px; }
   .vm-about b { font-weight: 650; }
   .vm-about .ver { margin-left: 6px; color: var(--faint); font-size: 11.5px; }
@@ -244,9 +250,9 @@
     display: flex; align-items: flex-start; gap: 0;
     padding: 3px 6px; border-radius: 6px; cursor: pointer;
     font-size: var(--fs-row); line-height: 1.45; color: var(--text);
-    user-select: none; -webkit-user-select: none;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
   }
-  .row:hover { background: var(--row-hover); }
+  .row:hover, .row.asked { background: var(--row-hover); }
   .row.sel { background: var(--row-sel); }
   /* read-only info rows (report/header) don't act selectable, but still light up */
   .row.info { cursor: default; }
@@ -358,7 +364,7 @@
     #vm-btn svg { width: 26px; height: 26px; }
     #vm-panel { font-size: 14px; }
     .vm-set { row-gap: 8px; }
-    .vm-act { min-height: 44px; }
+    .vm-act, #row-menu .vm-act { min-height: 44px; }
     .vm-act { font-size: 14px; }
     .seg button { font-size: 13px; padding: 7px 11px; }
     .stops { --thumb: 24px; height: 36px; }
@@ -451,6 +457,10 @@
       </div>
     </div>
   </div>
+</div>
+<div id="row-menu" hidden>
+  <button type="button" class="vm-act" id="rm-only">Show only this</button>
+  <button type="button" class="vm-act" id="rm-all">Show all</button>
 </div>
 
 <!-- three.js r160 (MIT, Three.js Authors), from vendor/; the build puts each
@@ -1166,14 +1176,23 @@ function drop(o) {
   }
   dispose(o);
 }
-// Hide or show the things at or below a node of the tree at `place`.
-function setHidden(node, place, hide) {
-  const touched = new Set();
-  eachThing(node, place, (n, at) => {
-    if (at.hidden.has(n) === hide) return;
+// Hide or show the things at or below each of `rows` ([node, place]); with `only`, do the
+// opposite to all others.
+function setHidden(rows, hide, only = false) {
+  const touched = new Set(), want = new Map();
+  const ask = (rows, hide) => {
+    for (const row of rows) eachThing(...row, (n, at) => {
+      if (!want.has(at)) want.set(at, new Map());
+      want.get(at).set(n, hide);
+    });
+  };
+  if (only) ask(allRows(), !hide);
+  ask(rows, hide);
+  for (const [at, things] of want) for (const [n, hide] of things) {
+    if (at.hidden.has(n) === hide) continue;
     if (hide) at.hidden.add(n); else at.hidden.delete(n);
     touched.add(bodies[at.body]);
-  });
+  }
   const lit = [hiNode, hiPlace];
   clearHighlight();
   for (const b of touched) cutBody(b);
@@ -1184,6 +1203,9 @@ function setHidden(node, place, hide) {
   showEyes();
 }
 let treeRoots = [];
+const allRows = () => treeRoots.map((r) => [r, null]);
+const showOnly = (node, place) => setHidden([[node, place]], false, true);
+const showAll = () => setHidden(allRows(), false);
 // The rows with an eye: { node, place, row, eye, state }.
 let eyes = [];
 let eyeCounts = null; // of the nodes above the things: [things, hidden ones]; null: to be counted
@@ -2246,7 +2268,7 @@ function addEye(row, node, place) {
   eye.innerHTML = '<svg aria-hidden="true"><use class="e-open" href="#i-eye"/><use class="e-shut" href="#i-eye-closed"/><use class="e-part" href="#i-eye-part"/></svg>';
   eye.addEventListener('click', (e) => {
     e.stopPropagation(); e.preventDefault();
-    setHidden(node, place, row.dataset.eye !== 'shut');
+    setHidden([[node, place]], row.dataset.eye !== 'shut');
   });
   row.appendChild(eye);
   eyes.push({ node, place, row, eye, state: null });
@@ -2363,6 +2385,70 @@ function buildTree(roots) {
 // Leaving the tree area drops the hover preview back to the selection; a click on
 // empty sidebar space (not on any row) deselects.
 document.getElementById('tree').addEventListener('mouseleave', unhover);
+
+// ---- the menu of a row ----
+// By a right click, the keyboard, or a finger held on the row, as Safari on iOS tells a
+// page of no other. Where there is nothing to do, the browser's own menu shows.
+const rowMenu = document.getElementById('row-menu');
+const HOLD_MS = 500, HOLD_PX = 10;
+let asked = null;   // the row whose menu is open, or was last
+let byKey = false;  // the last thing pressed was a key
+let hold = null;    // a finger on a row, its menu not yet open: { timer, x, y }
+let lifting = false; // a finger opened the menu; the click its lifting may give means nothing
+function openRowMenu(row, x, y) {
+  const eye = eyes.find((e) => e.row === row), some = bodies.some((b) => b.cut);
+  if (!eye && !some) return false;
+  closeRowMenu();
+  asked = row;
+  row.classList.add('asked');
+  const only = document.getElementById('rm-only'), all = document.getElementById('rm-all');
+  only.disabled = !eye; all.disabled = !some;
+  only.onclick = () => { closeRowMenu(); showOnly(eye.node, eye.place); };
+  rowMenu.hidden = false;
+  const { width, height } = rowMenu.getBoundingClientRect();
+  rowMenu.style.left = `${Math.max(8, Math.min(x, innerWidth - width - 8))}px`;
+  rowMenu.style.top = `${Math.max(8, Math.min(y, innerHeight - height - 8))}px`;
+  if (byKey) (eye ? only : all).focus({ preventScroll: true });
+  return true;
+}
+function closeRowMenu() {
+  if (rowMenu.hidden) return;
+  if (rowMenu.contains(document.activeElement)) (asked.matches('summary') ? asked : asked.querySelector('.eye'))?.focus({ preventScroll: true });
+  rowMenu.hidden = true;
+  asked.classList.remove('asked');
+}
+function endHold() { clearTimeout(hold?.timer); hold = null; }
+document.getElementById('rm-all').addEventListener('click', () => { closeRowMenu(); showAll(); });
+document.getElementById('tree').addEventListener('contextmenu', (e) => {
+  const row = e.target.closest('.row');
+  if (hold) lifting = true; // Android sends this for a held finger, before our time is up
+  endHold();
+  if (!row) return;
+  const { left, bottom } = row.getBoundingClientRect();
+  // Open already: it comes from the finger that opened it.
+  if (!rowMenu.hidden || openRowMenu(row, ...(byKey ? [left + 20, bottom] : [e.clientX, e.clientY]))) e.preventDefault();
+});
+document.getElementById('tree').addEventListener('pointerdown', (e) => {
+  const row = e.target.closest('.row');
+  if (e.pointerType === 'mouse' || !e.isPrimary || !row) return;
+  const { clientX: x, clientY: y } = e;
+  hold = { x, y, timer: setTimeout(() => { hold = null; lifting = openRowMenu(row, x, y); }, HOLD_MS) };
+});
+document.addEventListener('pointermove', (e) => { if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > HOLD_PX) endHold(); });
+document.addEventListener('pointerup', () => { endHold(); if (lifting) setTimeout(() => { lifting = false; }, HOLD_MS); });
+document.addEventListener('pointercancel', () => { endHold(); lifting = false; });
+document.addEventListener('click', (e) => {
+  if (!lifting) return;
+  lifting = false;
+  e.preventDefault(); e.stopPropagation();
+}, true);
+document.addEventListener('pointerdown', (e) => {
+  endHold(); lifting = byKey = false; // ahead of the tree's own: a second finger ends a hold
+  if (!rowMenu.contains(e.target)) closeRowMenu();
+}, true);
+document.addEventListener('keydown', (e) => { byKey = true; if (e.key === 'Escape') closeRowMenu(); }, true);
+document.addEventListener('scroll', closeRowMenu, true);
+window.addEventListener('resize', closeRowMenu);
 document.getElementById('side-scroll').addEventListener('click', (e) => {
   if (!e.target.closest('.row')) deselect();
 });
@@ -2526,7 +2612,7 @@ async function loadBlob(blob, up = 'y', fetched = false) {
   } catch (e) {
     out = { ok: false, error: `read failed: ${e.message}` };
   }
-  openMenu(false);
+  openMenu(false); closeRowMenu();
   showHeader(out.header || {});
   showReport(out.report, out.warnings || []);
   showUnits(out.units || []);

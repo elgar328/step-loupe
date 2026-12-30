@@ -25,7 +25,8 @@ Try it on a sample file (NIST CTC 05, public domain):
 - **Open from a URL:** add `?file=<url>` to the address (the file's host must
   allow CORS).
 - **Hide and show:** the eye at the right of a row in the tree hides that part,
-  or shows it again.
+  or shows it again. A right click on the row (on a touch screen, a long press)
+  shows it alone, or everything.
 - **View menu:** the settings button at the view's top right picks the axis
   that is up, either way round (or add `&up=z`, `&up=-y` and so on to a `?file=`
   address), switches to an orthographic view, sets
