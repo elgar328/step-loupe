@@ -24,6 +24,8 @@ Try it on a sample file (NIST CTC 05, public domain):
 - **Open a file:** drop it onto the page, or use the **Open STEP file** button.
 - **Open from a URL:** add `?file=<url>` to the address (the file's host must
   allow CORS).
+- **Hide and show:** the eye at the right of a row in the tree hides that part,
+  or shows it again.
 - **View menu:** the settings button at the view's top right picks the axis
   that is up, either way round (or add `&up=z`, `&up=-y` and so on to a `?file=`
   address), switches to an orthographic view, sets

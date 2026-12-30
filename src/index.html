@@ -303,6 +303,24 @@
   .k-Dimension .ico, .k-Tolerance .ico, .k-Datum .ico,
   .k-Curve .ico, .k-Point .ico, .k-Wireframe .ico { color: var(--amber); }
 
+  /* the eye at a row's right edge: closed when hidden, a mark when some of it is, and
+     when all shows, open under the pointer alone */
+  .eye {
+    flex: none; align-self: center; display: grid; place-items: center; width: 22px; height: 18px; margin: 0 -2px 0 6px; padding: 0;
+    color: var(--icon); background: none; border: 0; cursor: pointer;
+  }
+  .eye svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .eye use { display: none; }
+  [data-eye="shut"] .e-shut, [data-eye="part"] .e-part { display: inline; }
+  [data-eye="shut"] > .node-content { opacity: .45; }
+  @media (hover: hover) {
+    .row[data-eye="open"]:hover .e-open { display: inline; }
+    .eye:hover { color: #fff; }
+  }
+  [data-eye="open"] .eye:focus-visible .e-open { opacity: 1; display: inline; }
+  @media (hover: none) { [data-eye="open"] .e-open { display: inline; opacity: .4; } }
+  @media (pointer: coarse) { .eye { position: relative; width: 32px; } .eye::after { content: ''; position: absolute; inset: -5px 0; } }
+
   /* ---- detail (inspector) pane ---- */
   .detail-title {
     display: flex; align-items: baseline; gap: 6px; margin-bottom: 4px;
@@ -375,6 +393,9 @@
 <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/></symbol>
 <symbol id="i-sliders-horizontal" viewBox="0 0 24 24"><path d="M10 5H3"/><path d="M12 19H3"/><path d="M14 3v4"/><path d="M16 17v4"/><path d="M21 12h-9"/><path d="M21 19h-5"/><path d="M21 5h-7"/><path d="M8 10v4"/><path d="M8 12H3"/></symbol>
 <symbol id="i-turn-over" viewBox="0 0 24 24"><path d="M5 18v-7a6 6 0 0 1 12 0v7"/><path d="m13 14 4 4 4-4"/></symbol><!-- drawn for this page -->
+<symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-eye-closed" viewBox="0 0 24 24"><path d="m15 18-.722-3.25"/><path d="M2 8a10.645 10.645 0 0 0 20 0"/><path d="m20 15-1.726-2.05"/><path d="m4 15 1.726-2.05"/><path d="m9 18 .722-3.25"/></symbol>
+<symbol id="i-eye-part" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2" fill="currentColor" stroke="none"/></symbol><!-- drawn for this page -->
 <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></symbol>
 </svg>
 <div id="app">
@@ -606,6 +627,7 @@ function redraw(moving = false) {
   if (drawing) return;
   drawing = true;
   requestAnimationFrame(() => {
+    if (camera === persp && lastFit !== modelBox) { setPlanes(); persp.updateProjectionMatrix(); }
     rough = coarse && showCoarse();
     drawing = coarse = false;
     light.position.copy(LIGHT_FROM).applyQuaternion(camera.quaternion);
@@ -856,6 +878,7 @@ let ranges = new Map();
 // Component node id -> the repeated part it holds and which of its places it is:
 // { body, at }. Every place lists the same nodes, so a node there means nothing without it.
 let places = new Map();
+let HOME = { body: 0, at: 0, hidden: new Set() }; // the place of all that stands once
 let faceCount = [0, 0]; // the file's faces, and how many of them are filled
 // The stops of the transparency slider, from solid faces to lines alone: how opaque the
 // faces are, and the selected ones over them. They lie closer at the clear end, as faces
@@ -876,13 +899,16 @@ let hiNode = null, hiPlace = null, hiObjs = [], hiMeshes = [];
 
 function clearScene() {
   clearHighlight(); // first: it shares buffers with what goes next
+  for (const b of bodies) dropCuts(b);
   scene.remove(root);
   root.traverse(dispose);
   root = new THREE.Group(); scene.add(root);
   ranges.clear(); places.clear();
+  HOME = { body: 0, at: 0, hidden: new Set() }; eyes = [];
   bodies = []; faceCount = [0, 0];
   showFaces();
   document.getElementById('cut').hidden = true;
+  modelBox = shownBox = NO_FIT; treeRoots = []; eyeCounts = null;
   fitCamera(NO_FIT);
 }
 
@@ -906,7 +932,6 @@ function showFaces() {
   }
   M.hiPt.depthTest = M.hiPt.depthWrite = !on;
   LOOK.solid.value = on && !clear ? 1 : 0;
-  for (const b of bodies) if (b.rim) b.rim.visible = on && !clear;
   showBase();
   for (const o of hiObjs) o.visible = shows(o);
   const [all, filled] = faceCount, note = document.getElementById('unfilled');
@@ -924,23 +949,28 @@ const LINES = 0, CLEAR = 1, SOLID = 2;
 const look = () => { const [o] = OPACITY[opacityStop]; return o === 1 ? SOLID : o > 0 ? CLEAR : LINES; };
 function shows({ material: m, userData: { under } }) {
   if (under) return look() === CLEAR;
-  if (m === M.hiBack || m === PLACED.get(M.hiBack)) return look() === SOLID;
+  if ([M.hiBack, M.rim].some((k) => m === k || m === PLACED.get(k))) return look() === SOLID;
   return look() !== LINES || ![M.face, M.hiFace, M.hiOnly].includes(m);
 }
 function showBase() {
   for (const b of bodies) {
-    for (const o of [b.mesh, b.lines]) {
+    // What is lit whole stands in the place of these.
+    const instead = (o) => o === b.mesh || (o === b.lines && look() !== CLEAR);
+    for (const o of [b.mesh, b.lines, b.rim, b.dashed]) {
       if (!o) continue;
-      const lit = o === b.lines && look() === CLEAR ? null : b.lit;
-      o.visible = shows(o) && (o.isInstancedMesh || !lit);
-      if (!o.isInstancedMesh || o.userData.without === lit) continue;
+      const lit = instead(o) ? b.lit : null, { cut } = b;
+      o.visible = shows(o) && (o.isInstancedMesh || !(lit || cut));
+      if (!o.isInstancedMesh || (o.userData.lit === lit && o.userData.cut === cut)) continue;
       const { array } = o.instanceMatrix;
       o.count = 0;
       for (let i = 0; i < array.length; i += 16) {
-        if (!lit?.[i / 16]) array.set(b.matrices.subarray(i, i + 16), 16 * o.count++);
+        if (!lit?.[i / 16] && !cut?.[i / 16]) array.set(b.matrices.subarray(i, i + 16), 16 * o.count++);
       }
       o.instanceMatrix.needsUpdate = true;
-      o.userData.without = lit;
+      Object.assign(o.userData, { lit, cut });
+    }
+    for (const { objs, lit } of b.cuts) {
+      for (const o of objs) o.visible = shows(o) && !(lit && (o.userData.k === 'face' || (o.userData.k === 'edges' && look() !== CLEAR)));
     }
   }
 }
@@ -1021,6 +1051,159 @@ function shades(c) {
   return { light, face, edge: face.map((x) => (light < DARK ? x + (1 - x) * 0.45 : x * 0.35)) };
 }
 
+// ---- what is hidden ----
+// The things that can be hidden, each at each of its places: solids, surface bodies,
+// wireframes and display meshes, the lowest rows of the tree with an eye. A place keeps
+// which of its things are hidden (`hidden`), and nothing else does: the eyes of the rows
+// above follow from theirs. A body draws the places where nothing is hidden as one; those
+// where something is are its `cuts`: the places where the same things show, and the runs of
+// these. A place where all is hidden is in none. `cut` has a 1 for each place that is not
+// whole. All that draws, lights up, measures or picks goes by these two.
+const THING = new Set(['Solid', 'Surface body', 'Wireframe', 'Mesh']);
+const RUNS = ['faces', 'segs', 'dashes', 'pts'];
+// Calls fn(node, place) for every thing at or below a node of the tree at `place`.
+function eachThing(node, place, fn) {
+  if (THING.has(node.kind)) return fn(node, place || HOME);
+  const here = placeOf(node, place);
+  for (const c of node.children || []) eachThing(c, here, fn);
+}
+// Tell each body its things, with the runs of each.
+function findThings(roots) {
+  const known = new Set();
+  for (const r of roots) eachThing(r, null, (node, place) => {
+    const b = bodies[place.body];
+    b.at[place.at] = place;
+    if (known.has(node)) return;
+    known.add(node);
+    const thing = { node, faces: [], segs: [], dashes: [], pts: [], mesh: null }, seen = new Set();
+    const go = (n) => {
+      if (seen.has(n)) return;
+      seen.add(n);
+      const g = n.id != null && ranges.get(n.id);
+      if (g?.type === 'mesh') thing.mesh = g.obj;
+      else if (g?.count) thing[g.fallback ? 'dashes' : { face: 'faces', line: 'segs', point: 'pts' }[g.type]].push([g.start, g.count]);
+      for (const c of n.children || []) go(c);
+    };
+    go(node);
+    for (const k of RUNS) thing[k] = joined(thing[k]);
+    b.things.push(thing);
+  });
+}
+// The parts of `runs` that lie in `of`; both as joined() gives them.
+function within(runs, of) {
+  const out = [];
+  let k = 0;
+  for (const [start, n] of runs) {
+    while (k < of.length && of[k][0] + of[k][1] <= start) k++;
+    for (let i = k; i < of.length && of[i][0] < start + n; i++) {
+      const from = Math.max(start, of[i][0]);
+      out.push([from, Math.min(start + n, of[i][0] + of[i][1]) - from]);
+    }
+  }
+  return out;
+}
+function dropCuts(b) {
+  for (const { objs } of b.cuts) for (const o of objs) drop(o);
+  for (const o of b.left || []) drop(o);
+  if (b.left) for (const block of b.blocks) block.cut = false;
+  b.cuts = []; b.cut = b.left = null;
+}
+function cutBody(b) {
+  dropCuts(b);
+  const kinds = new Map();
+  b.at.forEach(({ hidden }, i) => {
+    if (!hidden.size) return;
+    (b.cut ||= new Uint8Array(b.at.length))[i] = 1;
+    const things = b.things.filter((t) => !hidden.has(t.node)), key = things.map((t) => t.node.id).join();
+    if (!kinds.has(key)) kinds.set(key, { things, at: [], objs: [], lit: false });
+    kinds.get(key).at.push(i);
+  });
+  for (const t of b.things) if (t.mesh) t.mesh.visible = !b.at[0].hidden.has(t.node);
+  for (const cut of kinds.values()) {
+    if (!cut.things.length) continue;
+    // Of what two things share, what either shows.
+    for (const k of RUNS) cut[k] = joined(cut.things.flatMap((t) => t[k]));
+    const placed = b !== bodies[0], at = placed ? placesOf(b, cut.at) : null, wires = b.n.seg - b.n.wire;
+    const put = (obj, k, to = root) => { obj.renderOrder = ORDER[k]; obj.userData.k = k; cut.objs.push(obj); to.add(obj); };
+    const own = placed ? root : b.whole; // the coarse form has its own of the first body
+    for (const r of cut.faces) put(facesOf(b, r, M.face, at), 'face', own);
+    for (const r of cut.segs) put(segsOf(b, r, M.edges, at), 'edges', own);
+    for (const r of within(cut.segs, [[wires, b.n.wire]])) put(segsOf(b, r, M.rim, at), 'rim');
+    for (const r of cut.dashes) put(segsOf(b, r, M.fallback, at), 'fallback');
+    b.cuts.push(cut);
+  }
+}
+const placesOf = (b, at) => new THREE.InstancedBufferAttribute(gatherRuns(b.matrices, joined(at.map((i) => [i, 1])), 16), 16);
+// A run of a body's triangles or segments, drawn from its own buffers, for a repeated part
+// at the places `at`.
+function facesOf(b, [start, count], material, at) {
+  const geo = new THREE.BufferGeometry(), all = b.mesh.geometry;
+  for (const k of ['position', 'normal', ...(material === M.face ? ['tint'] : [])]) geo.setAttribute(k, all.getAttribute(k));
+  geo.setIndex(all.index);
+  geo.setDrawRange(start * 3, count * 3);
+  if (!all.boundingSphere) all.computeBoundingSphere();
+  geo.boundingSphere = all.boundingSphere;
+  const obj = new THREE.Mesh(geo, material);
+  obj.userData.lent = true;
+  return at ? atPlaces(obj, at) : obj;
+}
+function segsOf(b, [start, count], material, at) {
+  const from = material === M.fallback ? b.dashed : b.lines;
+  const obj = at ? linesFrom(from.userData.texture, start, count, material, at) : linesOf(from, start, count, material);
+  obj.userData.lent = true;
+  return obj;
+}
+// Take an object off the screen. What it draws from the body's own buffers stays: to
+// dispose of it would free those.
+function drop(o) {
+  o.removeFromParent();
+  const geo = o.geometry;
+  if (o.userData.lent) {
+    for (const k of Object.keys(geo.attributes)) {
+      if (o.isMesh && !o.isLineSegments2 || geo.attributes[k].isInterleavedBufferAttribute) geo.deleteAttribute(k);
+    }
+    if (!o.isLineSegments2 && !o.userData.ownIndex) geo.setIndex(null);
+  }
+  dispose(o);
+}
+// Hide or show the things at or below a node of the tree at `place`.
+function setHidden(node, place, hide) {
+  const touched = new Set();
+  eachThing(node, place, (n, at) => {
+    if (at.hidden.has(n) === hide) return;
+    if (hide) at.hidden.add(n); else at.hidden.delete(n);
+    touched.add(bodies[at.body]);
+  });
+  const lit = [hiNode, hiPlace];
+  clearHighlight();
+  for (const b of touched) cutBody(b);
+  shownBox = bodies.some((b) => b.cut) ? null : modelBox;
+  document.getElementById('vm-fit').disabled = bodies.every((b) => !b.cuts.length && b.at.every((_, i) => b.cut?.[i]));
+  eyeCounts = null;
+  if (lit[0]) selectNode(...lit); else showFaces();
+  showEyes();
+}
+let treeRoots = [];
+// The rows with an eye: { node, place, row, eye, state }.
+let eyes = [];
+let eyeCounts = null; // of the nodes above the things: [things, hidden ones]; null: to be counted
+function showEyes() {
+  const seen = eyeCounts || new Map();
+  const count = (node, place) => {
+    if (THING.has(node.kind)) return [1, (place || HOME).hidden.has(node) ? 1 : 0];
+    const here = placeOf(node, place), sum = [0, 0];
+    for (const c of node.children || []) { const [n, h] = count(c, here); sum[0] += n; sum[1] += h; }
+    seen.set(node, sum);
+    return sum;
+  };
+  if (!eyeCounts) for (const r of treeRoots) count(r, null);
+  eyeCounts = seen;
+  for (const e of eyes) {
+    const [n, h] = seen.get(e.node) || count(e.node, e.place), state = !h ? 'open' : h === n ? 'shut' : 'part';
+    if (e.state !== state) { e.state = state; e.row.dataset.eye = state; e.eye.setAttribute('aria-label', state === 'shut' ? 'Show' : 'Hide'); }
+  }
+}
+
 // Draw `obj` at each of `matrices`, 16 numbers apiece, in one call. They may come as an
 // attribute, for several objects to share.
 function atPlaces(obj, matrices) {
@@ -1051,12 +1234,13 @@ function texturedLines(geo, texture, material, matrices) {
 // The `n` segments from `start` on of the first body's `lines`, from the same buffers.
 function linesOf(lines, start, n, material) {
   const geo = new LineSegmentsGeometry(), from = lines.geometry;
-  for (const [name, at, size] of [['instanceStart', 0, 3], ['instanceEnd', 3, 3], ['segmentTint', 0, 1]]) {
-    const { data } = from.getAttribute(name);
-    geo.setAttribute(name, new THREE.InterleavedBufferAttribute(data, size, start * data.stride + at));
+  for (const name of ['instanceStart', 'instanceEnd', 'segmentTint', 'instanceDistanceStart', 'instanceDistanceEnd']) {
+    const a = from.getAttribute(name);
+    if (a) geo.setAttribute(name, new THREE.InterleavedBufferAttribute(a.data, a.itemSize, start * a.data.stride + a.offset));
   }
   geo.setIndex(cornersOf(material));
   geo.instanceCount = n;
+  if (!from.boundingSphere) from.computeBoundingSphere();
   geo.boundingSphere = from.boundingSphere;
   return new LineSegments2(geo, material);
 }
@@ -1098,8 +1282,10 @@ function buildObjects(geom, wire, tints) {
     pts: new Float32Array(n.pt * 3), pos: new Float32Array(n.vert * 3), nor: new Int8Array(n.vert * 4), tri: new Uint32Array(n.tri * 3),
     matrices: b ? new Float32Array(n.place * 16) : new THREE.Matrix4().toArray(new Float32Array(16)),
     // Wireframe curves come after the edges, so that their rims can be drawn alone.
-    s: 0, w: n.seg - n.wire, f: 0, p: 0, v: 0, t: 0, at: 0, mesh: null, lines: null, rim: null, points: [], blocks: null,
+    s: 0, w: n.seg - n.wire, f: 0, p: 0, v: 0, t: 0, m: 0, mesh: null, lines: null, rim: null, dashed: null, points: [], blocks: null,
     lit: null, runs: null, partly: null,
+    // Its things and places, and those where some of them are hidden (cutBody).
+    things: [], at: [], cut: null, cuts: [], left: null,
     // Its faces and edges and what is lit of them, as they are and in the coarse form.
     whole: new THREE.Group(), rough: new THREE.Group(),
   }));
@@ -1126,11 +1312,11 @@ function buildObjects(geom, wire, tints) {
         far += Math.hypot(d[i * 3 + 3] - d[i * 3], d[i * 3 + 4] - d[i * 3 + 1], d[i * 3 + 5] - d[i * 3 + 2]);
         if (k) { b.fall[o + 3] = near; b.fall[o + 7] = far; } else { b.dist[(b.f + i) * 2] = near; b.dist[(b.f + i) * 2 + 1] = far; }
       }
-      ranges.set(id, { type: 'line', body: k, fallback: true });
+      ranges.set(id, { type: 'line', body: k, fallback: true, start: b.f, count: n });
       b.f += n;
     } else if (kind === KIND.point) {
       b.pts.set(d, b.p * 3);
-      ranges.set(id, { type: 'point', body: k, start: b.p++ });
+      ranges.set(id, { type: 'point', body: k, start: b.p++, count: 1 });
     } else if (kind === KIND.face) {
       ranges.set(id, { type: 'face', body: k, start: b.t / 3, count: tri.length / 3 });
       for (let i = 0; i < tri.length; i++) b.tri[b.t++] = tri[i] + b.v;
@@ -1143,9 +1329,9 @@ function buildObjects(geom, wire, tints) {
       }
     } else if (kind === KIND.place) {
       const b = bodies[tri[0]];
-      for (let c = 0; c < 12; c++) b.matrices[b.at * 16 + (c % 4) * 4 + (c >> 2)] = d[c];
-      b.matrices[b.at * 16 + 15] = 1;
-      places.set(id, { body: tri[0], at: b.at++ });
+      for (let c = 0; c < 12; c++) b.matrices[b.m * 16 + (c % 4) * 4 + (c >> 2)] = d[c];
+      b.matrices[b.m * 16 + 15] = 1;
+      places.set(id, { body: tri[0], at: b.m++, hidden: new Set() });
     } else if (kind === KIND.mesh) {
       // Meshes stay one object each: they are see-through, and three.js sorts
       // see-through objects far to near, which a merged mesh would lose.
@@ -1174,7 +1360,7 @@ function buildObjects(geom, wire, tints) {
       const edges = b.n.seg - b.n.wire;
       if (k) {
         b.lines = placedLines(b.segs, b.n.seg, M.edges, b.matrices.slice());
-        if (b.n.wire) b.rim = linesFrom(b.lines.userData.texture, edges, b.n.wire, M.rim, b.matrices);
+        if (b.n.wire) b.rim = linesFrom(b.lines.userData.texture, edges, b.n.wire, M.rim, b.matrices.slice());
       } else {
         const geo = new LineSegmentsGeometry();
         geo.setPositions(b.segs);
@@ -1187,15 +1373,16 @@ function buildObjects(geom, wire, tints) {
       if (b.rim) add(b.rim, ORDER.rim);
     }
     if (b.n.fall) {
-      if (k) add(placedLines(b.fall, b.n.fall, M.fallback, b.matrices), ORDER.fallback);
+      if (k) b.dashed = placedLines(b.fall, b.n.fall, M.fallback, b.matrices.slice());
       else {
         const geo = new LineSegmentsGeometry();
         geo.setPositions(b.fall);
         const dist = new THREE.InstancedInterleavedBuffer(b.dist, 2, 1);
         geo.setAttribute('instanceDistanceStart', new THREE.InterleavedBufferAttribute(dist, 1, 0));
         geo.setAttribute('instanceDistanceEnd', new THREE.InterleavedBufferAttribute(dist, 1, 1));
-        add(new LineSegments2(geo, M.fallback), ORDER.fallback);
+        b.dashed = new LineSegments2(geo, M.fallback);
       }
+      add(b.dashed, ORDER.fallback);
     }
     // Vertices are drawn only when highlighted (M.hiPt), but count for the camera fit.
     const step = b.wide / 2;
@@ -1204,9 +1391,12 @@ function buildObjects(geom, wire, tints) {
     b.points = b.points.filter(({ d }) => d.length);
     b.corners = corners(b.points);
   });
+  return boxOfDrawn();
+}
+function boxOfDrawn() {
   const axes = [0, 1, 2].map((i) => new THREE.Vector3().setComponent(i, 1));
   const max = reach(axes), min = reach(axes.map((a) => a.clone().negate()));
-  return new THREE.Box3(new THREE.Vector3(...min.map((x) => -x)), new THREE.Vector3(...max));
+  return max[0] === -Infinity ? NO_FIT : new THREE.Box3(new THREE.Vector3(...min.map((x) => -x)), new THREE.Vector3(...max));
 }
 
 function faceGeometry(pos, nor, tri) {
@@ -1229,14 +1419,42 @@ function corners(points) {
   return [lo, hi];
 }
 
+// What is drawn, for reach(): the bodies at the places where they are whole, and their cuts.
+function* drawn() {
+  for (const b of bodies) {
+    const at = [];
+    for (let i = 0; i < b.matrices.length / 16; i++) if (!b.cut?.[i]) at.push(i);
+    if (at.length) yield { matrices: b.matrices, points: b.points, corners: b.corners, at };
+    for (const cut of b.cuts) {
+      cut.points ||= cut.things.flatMap((t) => pointsOf(b, t));
+      cut.corners ||= corners(cut.points);
+      yield { matrices: b.matrices, points: cut.points, corners: cut.corners, at: cut.at };
+    }
+  }
+}
+function pointsOf(b, t) {
+  if (t.points) return t.points;
+  const step = b.wide / 2, some = (d, size, by, runs) => runs.map(([start, n]) => ({ d: d.subarray(start * size, (start + n) * size), step: by }));
+  // A face's vertices follow one another, as the faces do.
+  const verts = t.faces.map(([start, n]) => {
+    let lo = Infinity, hi = -1;
+    for (let i = start * 3; i < (start + n) * 3; i++) { const v = b.tri[i]; if (v < lo) lo = v; if (v > hi) hi = v; }
+    return [lo, hi - lo + 1];
+  });
+  t.points = [...some(b.pos, 3, 3, verts), ...some(b.pts, 3, 3, t.pts), ...some(b.segs, b.wide, step, t.segs), ...some(b.fall, b.wide, step, t.dashes)];
+  if (t.mesh) t.points.push({ d: t.mesh.geometry.getAttribute('position').array, step: 3 });
+  return t.points;
+}
+
 // How far what is drawn reaches along each of `dirs`: the most of its points' p·dir. A
 // place is gone through only for those along which its box reaches further than what was
 // found before it.
 function reach(dirs) {
   const most = new Float64Array(dirs.length).fill(-Infinity);
-  for (const { matrices: m, points, corners: [lo, hi] } of bodies) {
+  for (const { matrices: m, points, corners: [lo, hi], at } of drawn()) {
     if (!points.length) continue;
-    for (let o = 0; o < m.length; o += 16) {
+    for (const i of at) {
+      const o = i * 16;
       const open = [];
       dirs.forEach((dir, k) => {
         // The direction in the body's own frame, and how far its origin lies along it.
@@ -1304,10 +1522,10 @@ function* levels() {
   if (!renderer.capabilities.isWebGL2 || bodies.reduce((sum, b) => sum + placed(b), 0) < HEAVY) return;
   const heavy = bodies.map((b) => placed(b) >= HEAVY_BODY);
   const edges = bodies.map(() => []), faces = []; // as runs [start, count]: of each body, of the first
-  for (const { body, type, start, count } of ranges.values()) {
+  for (const { body, type, start, count, fallback } of ranges.values()) {
     const { n } = bodies[body];
     if (!heavy[body] || !count) continue;
-    if (type === 'line' && start < n.seg - n.wire) edges[body].push([start, count]);
+    if (type === 'line' && !fallback && start < n.seg - n.wire) edges[body].push([start, count]);
     else if (type === 'face' && !body) faces.push([start, count]);
   }
   const most = Math.max(...bodies.map((b, k) => (heavy[k] ? b.n.vert : 0)));
@@ -1322,14 +1540,6 @@ function* levels() {
       if (!b.mesh.geometry.boundingSphere) b.mesh.geometry.computeBoundingSphere();
       ball.copy(b.mesh.geometry.boundingSphere);
     }
-    // A run of the body's own triangles.
-    const facesOf = (at, start, count) => {
-      const geo = new THREE.BufferGeometry(), all = b.mesh.geometry;
-      for (const a of ['position', 'normal', 'tint']) geo.setAttribute(a, all.getAttribute(a));
-      geo.setIndex(all.index);
-      geo.setDrawRange(start * 3, count * 3);
-      return atPlaces(new THREE.Mesh(geo, M.face), at);
-    };
     // `whole` makes the block's objects as they are, to stand where the attribute given
     // says. `of` says which of the body's faces or segments it holds.
     const block = (of, [lo, hi], tri, line, wire, whole) => {
@@ -1369,18 +1579,18 @@ function* levels() {
           return [tri.length ? atPlaces(new THREE.Mesh(faceGeometry(...merge.corners(tri)), M.face), at) : null, lines];
         });
       }
-      blocks.push({ list, centre, radius, of, lit: null });
+      blocks.push({ list, centre, radius, of, lit: null, cut: false });
     };
     const none = { ends: new Float32Array(0), runs: [] };
     if (k) {
-      block(null, b.corners, b.tri, edgesOf(b, edges[k]), b.n.wire, (at) => [b.mesh && facesOf(at, 0, b.n.tri),
+      block(null, b.corners, b.tri, edgesOf(b, edges[k]), b.n.wire, (at) => [b.mesh && facesOf(b, [0, b.n.tri], M.face, at),
         b.lines && linesFrom(b.lines.userData.texture, 0, b.n.seg, M.edges, at)]);
       b.blocks = blocks;
       yield;
       continue;
     }
     for (const { start, count, box } of blocksOf(faces, 1, (i, c, e) => b.pos[b.tri[i * 3 + e] * 3 + c], 3)) {
-      block(['faces', start, count], box, b.tri.subarray(start * 3, (start + count) * 3), none, 0, (at) => [facesOf(at, start, count)]);
+      block(['faces', start, count], box, b.tri.subarray(start * 3, (start + count) * 3), none, 0, (at) => [facesOf(b, [start, count], M.face, at)]);
       yield;
     }
     for (const { runs, start, count, box } of blocksOf(edges[0], 2, (i, c, e) => b.segs[i * 6 + e * 3 + c], 2)) {
@@ -1564,10 +1774,11 @@ function pickLevels(px) {
   };
   // CSS pixels to a unit of length: at a distance of 1, or in the orthographic view at any.
   const scale = view.clientHeight / 2 * (camera === ortho ? ortho.zoom / ortho.top : 1 / Math.tan(persp.fov * Math.PI / 360));
-  for (const { blocks, matrices } of bodies) {
-    for (const { list, centre, radius, lit } of blocks || []) {
+  for (const { blocks, matrices, cut: cuts } of bodies) {
+    for (const { list, centre, radius, lit, of, cut } of blocks || []) {
       for (const l of list) l.base.n = l.lit.n = 0;
       for (let o = 0; o < matrices.length; o += 16) {
+        if (of ? cut : cuts?.[o / 16]) continue;
         PLACE.fromArray(matrices, o);
         const grown = PLACE.getMaxScaleOnAxis();
         BALL.center.fromArray(centre).applyMatrix4(PLACE);
@@ -1616,7 +1827,7 @@ function showCoarse() {
         }
       }
     }
-    for (const o of b.partly || []) o.visible = shows(o);
+    for (const o of [...(b.left || []), ...(b.partly || [])]) o.visible = shows(o);
   }
   return true;
 }
@@ -1639,25 +1850,33 @@ function litCopies(obj, kinds, at, group) {
 // Which blocks of a body are lit whole. What is lit in the others is drawn as it is. Done
 // once for a highlight, when the view first moves.
 function lightBlocks(b) {
+  if (b.cut && !b.left && b === bodies[0]) leftOf(b);
   if (b.partly || !(b.lit || b.runs)) return;
   b.partly = [];
-  if (!b.runs) {
+  if (b !== bodies[0]) {
     for (const block of b.blocks) block.lit = b.lit;
     return;
   }
-  const rest = { faces: [], segs: [] }, next = { faces: 0, segs: 0 };
-  for (const block of b.blocks) { // these follow one another, as the runs do
-    const [kind, start, count] = block.of, runs = b.runs[kind], within = [];
-    while (next[kind] < runs.length && runs[next[kind]][0] + runs[next[kind]][1] <= start) next[kind]++;
-    for (let i = next[kind]; i < runs.length && runs[i][0] < start + count; i++) {
-      const from = Math.max(start, runs[i][0]);
-      within.push([from, Math.min(start + count, runs[i][0] + runs[i][1]) - from]);
-    }
-    if (amount(within) === count) block.lit = [1];
-    else rest[kind].push(...within);
+  const rest = { faces: [], segs: [] };
+  for (const block of b.blocks) {
+    const [kind, ...run] = block.of, on = within([run], b.runs[kind]);
+    if (amount(on) === run[1]) block.lit = [1];
+    else rest[kind].push(...on);
   }
   b.partly = litRuns(b, joined(rest.faces), joined(rest.segs), null);
   for (const o of b.partly) b.rough.add(o);
+}
+// Leave the first body's blocks out that are hidden, some or all of each, and draw what
+// shows of them as it is.
+function leftOf(b) {
+  const left = { faces: [], segs: [] };
+  for (const block of b.blocks) {
+    const [kind, ...run] = block.of, some = b.cuts.length ? within([run], b.cuts[0][kind]) : [];
+    block.cut = amount(some) < run[1];
+    if (block.cut) left[kind].push(...some);
+  }
+  const put = (o, k) => { o.renderOrder = ORDER[k]; b.rough.add(o); return o; };
+  b.left = [...joined(left.faces).map((r) => put(facesOf(b, r, M.face), 'face')), ...joined(left.segs).map((r) => put(segsOf(b, r, M.edges), 'edges'))];
 }
 
 // ---- up axis ----
@@ -1678,7 +1897,24 @@ const UP = {
 };
 let upAxis = 'y';
 const NO_FIT = new THREE.Box3();
-let lastFit = NO_FIT; // the box round all that is drawn
+let lastFit = NO_FIT; // the box last fitted
+let modelBox = NO_FIT, shownBox = null; // round the whole model, and round what of it is not hidden (null: to be found)
+const boxNow = () => shownBox ||= boxOfDrawn();
+// From where the orthographic camera looks at the target: clear of the whole model, which
+// stands to one side of a part of it.
+const orthoRoom = () => sizeOf(modelBox) + (modelBox.isEmpty() ? 0 : modelBox.getCenter(new THREE.Vector3()).distanceTo(controls.target));
+// How near and far the camera sees. It may have been fitted to a small part of the model,
+// the rest of which may show again: then `near` grows from what suits the part to what
+// suits the model as the camera draws back, or far faces would run into one another.
+function setPlanes() {
+  const size = sizeOf(lastFit), all = sizeOf(modelBox);
+  if (camera === ortho) {
+    ortho.near = size / 100; ortho.far = Math.max(size * 1000, all * 10, 2 * orthoRoom() + all);
+  } else {
+    persp.near = Math.max(size / 100, Math.min(camera.position.distanceTo(controls.target) / 200, all / 100));
+    persp.far = all * 1000;
+  }
+}
 const upAsked = (new URLSearchParams(location.search).get('up') || '').toLowerCase();
 const upParam = Object.keys(UP).includes(upAsked) ? upAsked : 'y';
 
@@ -1693,7 +1929,7 @@ function setUp(axis) {
   upAxis = axis;
   persp.up.copy(UP[axis].up); ortho.up.copy(UP[axis].up);
   newControls();
-  fitCamera(lastFit);
+  fitShown();
   const reversed = axis.startsWith('-');
   pressSeg('seg-up', axis.at(-1));
   for (const b of document.getElementById('seg-up').children) b.textContent = (reversed ? '\u2212' : '') + b.dataset.v.toUpperCase();
@@ -1709,18 +1945,16 @@ function setProjection(kind) {
   const target = controls.target;
   const dir = camera.position.clone().sub(target);
   const tan = Math.tan(persp.fov * Math.PI / 360);
-  const size = viewSize();
   if (next === ortho) {
     const half = dir.length() * tan;
     ortho.top = half; ortho.bottom = -half; ortho.zoom = 1;
-    dir.setLength(Math.max(dir.length(), size));
-    ortho.near = size / 100; ortho.far = size * 1000;
+    dir.setLength(orthoRoom());
   } else {
     dir.setLength(ortho.top / ortho.zoom / tan);
-    persp.near = size / 100; persp.far = size * 1000;
   }
   next.position.copy(target).add(dir);
   camera = next;
+  setPlanes();
   updateProjection();
   newControls();
 }
@@ -1735,9 +1969,7 @@ function putOpacity() {
   el.value = opacityStop;
   el.setAttribute('aria-valuetext', `${Math.round((1 - OPACITY[opacityStop][0]) * 100)}%`);
 }
-function viewSize() {
-  return lastFit.isEmpty() ? 1 : lastFit.getSize(new THREE.Vector3()).length() || 1;
-}
+const sizeOf = (box) => (box.isEmpty() ? 1 : box.getSize(new THREE.Vector3()).length() || 1);
 function pressSeg(id, v) {
   for (const b of document.getElementById(id).children) b.setAttribute('aria-pressed', String(b.dataset.v === v));
 }
@@ -1751,7 +1983,7 @@ for (const b of document.getElementById('seg-up').children) b.addEventListener('
 document.getElementById('up-rev').addEventListener('click', () => setUp(upAxis.startsWith('-') ? upAxis.at(-1) : `-${upAxis}`));
 for (const b of document.getElementById('seg-proj').children) b.addEventListener('click', () => setProjection(b.dataset.v));
 document.getElementById('transparency').addEventListener('input', (e) => setOpacity(Number(e.target.value)));
-document.getElementById('vm-fit').addEventListener('click', () => { openMenu(false); fitCamera(lastFit); });
+document.getElementById('vm-fit').addEventListener('click', () => { openMenu(false); fitShown(); });
 pressSeg('seg-proj', camera === ortho ? 'ortho' : 'persp');
 putOpacity();
 // Ways out: the button again, a press anywhere else, or Escape.
@@ -1760,6 +1992,8 @@ document.addEventListener('pointerdown', (e) => {
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') openMenu(false); });
 
+// With all of it hidden, the view stays.
+function fitShown() { if (!boxNow().isEmpty()) fitCamera(boxNow()); }
 function fitCamera(box) {
   lastFit = box;
   document.getElementById('vm-fit').disabled = box.isEmpty();
@@ -1786,18 +2020,17 @@ function fitCamera(box) {
   const front = along(forward);
   const half = along(...aside(right, 1 / (0.9 * aspect)), ...aside(up, 1 / 0.9));
   let dist = along(...[...aside(right, 1 / tanH), ...aside(up, 1 / tanV)].map((v) => v.add(forward)));
-  const size = box.getSize(new THREE.Vector3()).length() || 1;
+  const size = sizeOf(box);
   if (camera === ortho) {
-    // Seen from a box's length away, so no point is behind the camera.
     ortho.top = half || size / 2; ortho.bottom = -ortho.top; ortho.zoom = 1;
-    dist = size;
+    dist = orthoRoom();
   } else {
     // Stay clear of the nearest point, past the near plane set below.
     dist = Math.max(dist, front + size / 50);
   }
 
   camera.position.copy(c).add(forward.multiplyScalar(dist));
-  camera.near = size / 100; camera.far = size * 1000;
+  setPlanes();
   updateProjection();
   controls.update();
 }
@@ -1822,12 +2055,12 @@ function lit(out, body) {
   return out.get(body);
 }
 
-// Runs [start, count] in order, those that sit next to each other made one.
+// Runs [start, count] in order, those that touch or overlap made one.
 function joined(runs) {
   const out = [];
   for (const [start, n] of runs.sort((a, b) => a[0] - b[0])) {
     const last = out.at(-1);
-    if (last && last[0] + last[1] === start) last[1] += n; else out.push([start, n]);
+    if (last && last[0] + last[1] >= start) last[1] = Math.max(last[1], start + n - last[0]); else out.push([start, n]);
   }
   return out;
 }
@@ -1873,54 +2106,58 @@ function highlight(b, ids, at, isPicked) {
       if (isPicked(id)) ptRuns.push([r.start, 1]);
     } else if (r.type === 'face') {
       if (r.count) faceRuns.push([r.start, r.count]);
-    } else {
+    } else if (r.obj.visible) {
       r.obj.material = M.hiMesh;
       hiMeshes.push(r.obj);
     }
   }
-  const faces = joined(faceRuns), segs = joined(segRuns), placed = b !== bodies[0];
-  const matrices = !placed ? null : at.size ? gatherRuns(b.matrices, joined([...at].map((i) => [i, 1])), 16) : b.matrices;
-  const whole = amount(faces) === b.n.tri && amount(segs) === b.n.seg;
-  if (whole) b.lit = Uint8Array.from({ length: b.matrices.length / 16 }, (_, i) => (!at.size || at.has(i) ? 1 : 0));
-  if (!placed) b.runs = { faces, segs };
-  const put = (obj, to) => { hiObjs.push(obj); to.add(obj); };
-  // The coarse form has its own for all but some of a repeated part.
-  for (const o of litRuns(b, faces, segs, matrices, whole)) put(o, placed && !whole ? root : b.whole);
-  if (ptRuns.length) {
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(gatherRuns(b.pts, joined(ptRuns), 3), 3));
-    const obj = new THREE.Points(geo, M.hiPt);
-    obj.renderOrder = ORDER.hiPt;
-    put(placed ? atPlaces(obj, matrices) : obj, root);
+  const placed = b !== bodies[0], all = { faces: joined(faceRuns), segs: joined(segRuns), pts: joined(ptRuns) };
+  // Once for the places where the body is whole, and once for each cut.
+  const wanted = Array.from({ length: b.matrices.length / 16 }, (_, i) => i).filter((i) => !at.size || at.has(i));
+  for (const cut of [null, ...b.cuts]) {
+    const here = cut ? cut.at.filter((i) => !at.size || at.has(i)) : wanted.filter((i) => !b.cut?.[i]);
+    if (!here.length) continue;
+    const { faces, segs, pts } = cut ? Object.fromEntries(Object.keys(all).map((k) => [k, joined(within(all[k], cut[k]))])) : all;
+    const matrices = placed ? placesOf(b, here) : null;
+    const whole = amount(faces) === (cut ? amount(cut.faces) : b.n.tri) && amount(segs) === (cut ? amount(cut.segs) : b.n.seg) && (!cut || here.length === cut.at.length);
+    if (whole && cut) cut.lit = true;
+    if (whole && !cut) { b.lit = new Uint8Array(b.matrices.length / 16); for (const i of here) b.lit[i] = 1; }
+    if (!placed) b.runs = { faces, segs };
+    const put = (obj, to) => { hiObjs.push(obj); to.add(obj); };
+    // The coarse form has its own for all but some of a repeated part.
+    for (const o of litRuns(b, faces, segs, matrices, whole)) put(o, placed && (cut || !whole) ? root : b.whole);
+    if (pts.length) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(gatherRuns(b.pts, pts, 3), 3));
+      const obj = new THREE.Points(geo, M.hiPt);
+      obj.renderOrder = ORDER.hiPt;
+      put(placed ? atPlaces(obj, matrices) : obj, root);
+    }
   }
 }
 // The objects that light up the given runs of a body's triangles and segments, for a
-// repeated part at `matrices`. What they take from the body's own buffers is `lent`.
+// repeated part at `matrices`. Long runs are drawn from the body's own buffers, many short
+// ones (the edges of a face, say) from a copy.
+const LONG = 1000; // triangles or segments, on average
+const few = (runs) => runs.length === 1 || amount(runs) > LONG * runs.length;
 function litRuns(b, faces, segs, matrices, whole = false) {
   const out = [];
-  const put = (obj, k, lent) => {
-    obj.renderOrder = ORDER[k];
-    obj.userData.lent = lent;
-    out.push(obj);
-  };
-  if (faces.length) {
-    const geo = new THREE.BufferGeometry(), all = b.mesh.geometry, one = faces.length === 1;
-    for (const k of ['position', 'normal']) geo.setAttribute(k, all.getAttribute(k));
-    geo.setIndex(one ? all.index : new THREE.BufferAttribute(gatherRuns(all.index.array, faces, 3), 1));
-    if (one) geo.setDrawRange(faces[0][0] * 3, faces[0][1] * 3);
-    geo.boundingSphere = all.boundingSphere;
-    const k = whole ? 'hiOnly' : 'hiFace', obj = new THREE.Mesh(geo, M[k]);
-    put(matrices ? atPlaces(obj, matrices) : obj, k, { index: one });
+  const put = (obj, k) => { obj.renderOrder = ORDER[k]; out.push(obj); };
+  const k = whole ? 'hiOnly' : 'hiFace';
+  if (few(faces)) for (const r of faces) put(facesOf(b, r, M[k], matrices), k);
+  else if (faces.length) {
+    const obj = facesOf(b, [0, amount(faces)], M[k], matrices);
+    obj.geometry.setIndex(new THREE.BufferAttribute(gatherRuns(b.tri, faces, 3), 1));
+    obj.userData.ownIndex = true;
+    put(obj, k);
   }
-  if (segs.length) {
-    const n = amount(segs), one = segs.length === 1;
-    const own = one ? null : gatherRuns(b.segs, segs, b.wide, matrices ? segmentArray(n) : undefined);
-    const geo = own && !matrices ? new LineSegmentsGeometry().setPositions(own) : null;
-    geo?.setIndex(EDGE_SEGMENT);
-    for (const k of ['hiBack', 'hiLine']) {
-      if (one) put(matrices ? linesFrom(b.lines.userData.texture, segs[0][0], n, M[k], matrices) : linesOf(b.lines, segs[0][0], n, M[k]), k, {});
-      else put(matrices ? placedLines(own, n, M[k], matrices) : new LineSegments2(geo, M[k]), k, null);
-    }
+  const n = amount(segs), lend = few(segs);
+  const own = lend || !n ? null : gatherRuns(b.segs, segs, b.wide, matrices ? segmentArray(n) : undefined);
+  const geo = own && !matrices ? new LineSegmentsGeometry().setPositions(own) : null;
+  geo?.setIndex(EDGE_SEGMENT);
+  for (const k of ['hiBack', 'hiLine']) {
+    if (lend) for (const r of segs) put(segsOf(b, r, M[k], matrices), k);
+    else if (n) put(matrices ? placedLines(own, n, M[k], matrices) : new LineSegments2(geo, M[k]), k);
   }
   return out;
 }
@@ -1938,18 +2175,10 @@ function dimRest(on) {
 
 function clearHighlight() {
   dimRest(false);
-  for (const o of [...hiObjs, ...bodies.flatMap((b) => b.partly || [])]) {
-    o.removeFromParent();
-    // Disposing would free the body's own buffers as well.
-    const { lent } = o.userData, geo = o.geometry;
-    for (const k of lent ? Object.keys(geo.attributes) : []) {
-      if (o.isMesh && !o.isLineSegments2 || geo.attributes[k].isInterleavedBufferAttribute) geo.deleteAttribute(k);
-    }
-    if (lent?.index) geo.setIndex(null);
-    dispose(o);
-  }
+  for (const o of [...hiObjs, ...bodies.flatMap((b) => b.partly || [])]) drop(o);
   for (const b of bodies) {
     if (b.partly) for (const block of b.blocks) block.lit = null;
+    for (const cut of b.cuts) cut.lit = false;
     b.lit = b.runs = b.partly = null;
   }
   showBase();
@@ -2007,6 +2236,21 @@ function rowInner(node, { chevron }) {
   const mark = group ? '' : icon ? `<svg class="ico" aria-hidden="true"><use href="#i-${icon}"/></svg>` : '<span class="dot"></span>';
   return `${chev}<div class="node-content"><div class="node-title">${mark}<span class="label">${esc(node.label)}</span>${id}${none}</div></div>`;
 }
+// Give a row its eye, if there is something in it to hide.
+function addEye(row, node, place) {
+  let any = THING.has(node.kind);
+  if (!any && (node.kind === 'Group' || isPart(node))) eachThing(node, place, () => { any = true; });
+  if (!any) return;
+  const eye = document.createElement('button');
+  eye.type = 'button'; eye.className = 'eye';
+  eye.innerHTML = '<svg aria-hidden="true"><use class="e-open" href="#i-eye"/><use class="e-shut" href="#i-eye-closed"/><use class="e-part" href="#i-eye-part"/></svg>';
+  eye.addEventListener('click', (e) => {
+    e.stopPropagation(); e.preventDefault();
+    setHidden(node, place, row.dataset.eye !== 'shut');
+  });
+  row.appendChild(eye);
+  eyes.push({ node, place, row, eye, state: null });
+}
 
 // ---- detail (inspector) pane ----
 function detailValueHtml(k, v) {
@@ -2061,12 +2305,14 @@ function renderNode(node, depth, place = null) {
     sum.className = rowClass(node);
     sum.setAttribute('style', pad);
     sum.innerHTML = rowInner(node, { chevron: true });
+    addEye(sum, node, place);
     det.appendChild(sum);
     let filled = false;
     det.addEventListener('toggle', () => {
       if (det.open && !filled) {
         filled = true;
         for (const c of node.children) det.appendChild(renderNode(c, depth + 1, place));
+        showEyes();
       }
     });
     sum.addEventListener('click', (e) => {
@@ -2082,6 +2328,7 @@ function renderNode(node, depth, place = null) {
   row.className = rowClass(node);
   row.setAttribute('style', pad);
   row.innerHTML = rowInner(node, { chevron: false });
+  addEye(row, node, place);
   if (!(node.kind === 'Group')) {
     row.addEventListener('click', () => (row === selRow ? deselect() : selectRow(row, node, place)));
     row.addEventListener('mouseenter', () => hoverNode(node, place));
@@ -2285,7 +2532,7 @@ async function loadBlob(blob, up = 'y', fetched = false) {
   showUnits(out.units || []);
   const tree = document.getElementById('tree');
   tree.innerHTML = '';
-  selRow = null; selNode = null; clearDetail(); // drop lingering selection from the last file
+  selRow = null; selNode = selPlace = null; clearDetail(); // drop lingering selection from the last file
   clearScene();
   const fail = (why) => {
     tree.innerHTML = `<pre class="err">${esc(why)}</pre>`;
@@ -2305,12 +2552,15 @@ function show(out, geom, up) {
   HLMAP = out.hl || {};
   const wire = new Set((out.nodes || [])
     .filter((n) => n && (n.kind === 'Curve' || n.kind === 'Point')).map((n) => n.id));
-  lastFit = buildObjects(geom, wire, paint(out.nodes || [], out.groups || []));
+  modelBox = shownBox = buildObjects(geom, wire, paint(out.nodes || [], out.groups || []));
   faceCount = out.faces || faceCount;
   showFaces();
   document.getElementById('cut').hidden = !out.short;
   setUp(up);
-  document.getElementById('tree').appendChild(buildTree(linkTree(out)));
+  treeRoots = linkTree(out);
+  findThings(treeRoots);
+  document.getElementById('tree').appendChild(buildTree(treeRoots));
+  showEyes();
   setDrop('none');
   buildLevels();
 }

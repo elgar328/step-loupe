@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The sidebar's edge can be dragged to make it wider or narrower. The width is
   remembered.
 - A name the tree cuts short shows whole on hover, and always in the details.
+- Parts, solids and other bodies can be hidden and shown again by the eye at the
+  right edge of their row in the tree, each place of a repeated part on its own.
+  A parent marks that some of what it holds is hidden. Hidden things are left out
+  of **Fit to view**. Opening a file shows everything.
 
 ### Changed
 
