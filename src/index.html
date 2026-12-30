@@ -217,6 +217,7 @@
     background: var(--menu); border-radius: 10px;
   }
   #row-menu .vm-act { width: 100%; min-height: 30px; }
+  #row-menu [hidden] { display: none; }
   .vm-about { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px 2px; }
   .vm-about b { font-weight: 650; }
   .vm-about .ver { margin-left: 6px; color: var(--faint); font-size: 11.5px; }
@@ -459,6 +460,7 @@
   </div>
 </div>
 <div id="row-menu" hidden>
+  <button type="button" class="vm-act" id="rm-hide">Hide</button>
   <button type="button" class="vm-act" id="rm-only">Show only this</button>
   <button type="button" class="vm-act" id="rm-all">Show all</button>
 </div>
@@ -2692,14 +2694,15 @@ function lightOver(hit) {
   redraw();
 }
 const canvas = renderer.domElement;
-const onCanvas = (e, fn) => { const { left, top } = canvas.getBoundingClientRect(); fn(e.clientX - left, e.clientY - top); };
+const onCanvas = (e, fn) => { const { left, top } = canvas.getBoundingClientRect(); return fn(e.clientX - left, e.clientY - top); };
 const TAP = 4, TAP_TOUCH = 10; // CSS pixels a press may move and still be a click
 const REST = 80; // ms: on a large model a drawing takes a while, so there the mouse has to rest first
-let pressed = null; // what a click may come of: { id, x, y, far }
+const MAC = /Mac/.test(navigator.platform);
+let pressed = null; // what a click may come of: { id, x, y, far, right }
 let lookAt = null;  // where the mouse was last
 let looking = 0;    // the timer of the look for what the mouse is over
 function endLook() { clearTimeout(looking); looking = 0; clearOver(); }
-function endPress() { pressed = null; endLook(); }
+function endPress() { pressed = null; endHold(); endLook(); }
 // Once moved too far it is a drag, wherever it ends.
 function stillPressed(e) {
   if (pressed && Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) > pressed.far) pressed = null;
@@ -2708,10 +2711,14 @@ function stillPressed(e) {
 canvas.addEventListener('pointerdown', (e) => {
   const again = !e.isPrimary; // a second finger
   endPress();
-  // A press that closes a menu does no more than that, and one with a key moves the view.
+  // A press that closes a menu does no more than that. On a Mac, Control makes it a right
+  // click; elsewhere, and with the other keys, it moves the view.
   if (again || dismissed || !renderer.capabilities.isWebGL2 || !document.getElementById('vm-panel').hidden) return;
-  if (e.button || e.ctrlKey || e.metaKey || e.shiftKey) return;
-  pressed = { id: e.pointerId, x: e.clientX, y: e.clientY, far: e.pointerType === 'mouse' ? TAP : TAP_TOUCH };
+  const right = e.button === 2 || (MAC && e.button === 0 && e.ctrlKey);
+  if (!right && (e.button || e.ctrlKey || e.metaKey || e.shiftKey)) return;
+  const mouse = e.pointerType === 'mouse';
+  pressed = { id: e.pointerId, x: e.clientX, y: e.clientY, far: mouse ? TAP : TAP_TOUCH, right };
+  if (!mouse) startHold(e, () => { pressed = null; return onCanvas(e, viewMenu); });
 });
 canvas.addEventListener('pointermove', (e) => {
   if (pressed?.id === e.pointerId) stillPressed(e);
@@ -2724,8 +2731,13 @@ canvas.addEventListener('pointermove', (e) => {
     if (!held && rowMenu.hidden && document.getElementById('vm-panel').hidden) onCanvas(lookAt, (x, y) => lightOver(pickAt(x, y)));
   }, big ? REST : 0);
 });
+canvas.addEventListener('pointerup', (e) => {
+  if (pressed?.id !== e.pointerId || !stillPressed(e)?.right) return;
+  pressed = null;
+  onCanvas(e, viewMenu);
+});
 canvas.addEventListener('click', (e) => {
-  if (!stillPressed(e)) return;
+  if (!stillPressed(e) || pressed.right) return;
   pressed = null;
   onCanvas(e, clickAt);
 });
@@ -2734,8 +2746,16 @@ canvas.addEventListener('pointerleave', endLook);
 canvas.addEventListener('wheel', endLook, { passive: true });
 canvas.addEventListener('webglcontextlost', dropPicks);
 window.addEventListener('resize', endLook);
+// The menu in the view is for the solid under the pointer, or for what is selected if that
+// is a solid or a part that holds it.
+function viewMenu(x, y) {
+  const hit = pickAt(x, y), rows = hit && rowsTo(hit), n = hit && rows.length - hit.way.length;
+  const { left, top } = canvas.getBoundingClientRect();
+  if (hit && !rows.slice(0, n + 1).some((r, i) => (i === n || isPart(r.node)) && r.node === selNode && r.place === selPlace)) selectWay(rows.slice(0, n + 1));
+  return openRowMenu(hit ? selRow : null, x + left, y + top, true);
+}
 
-// ---- the menu of a row ----
+// ---- the menu of a row, and of the view ----
 // By a right click, the keyboard, or a finger held on the row, as Safari on iOS tells a
 // page of no other. Where there is nothing to do, the browser's own menu shows.
 const rowMenu = document.getElementById('row-menu');
@@ -2745,12 +2765,16 @@ let byKey = false;  // the last thing pressed was a key
 let hold = null;    // a finger on a row, its menu not yet open: { timer, x, y }
 let dismissed = false; // this press closed the menu
 let lifting = false; // a finger opened the menu; the click its lifting may give means nothing
-function openRowMenu(row, x, y) {
-  const eye = eyes.find((e) => e.row === row), some = bodies.some((b) => b.cut);
+function openRowMenu(row, x, y, inView = false) {
+  const eye = row && eyes.find((e) => e.row === row), some = bodies.some((b) => b.cut);
   if (!eye && !some) return false;
   closeRowMenu();
-  asked = row;
-  row.classList.add('asked');
+  asked = inView ? null : row; // null: in the view
+  asked?.classList.add('asked');
+  // The tree has its eyes for this.
+  const hide = document.getElementById('rm-hide');
+  hide.hidden = !inView; hide.disabled = !eye;
+  hide.onclick = () => { closeRowMenu(); setHidden([[eye.node, eye.place]], true); };
   const only = document.getElementById('rm-only'), all = document.getElementById('rm-all');
   only.disabled = !eye; all.disabled = !some;
   only.onclick = () => { closeRowMenu(); showOnly(eye.node, eye.place); };
@@ -2758,14 +2782,14 @@ function openRowMenu(row, x, y) {
   const { width, height } = rowMenu.getBoundingClientRect();
   rowMenu.style.left = `${Math.max(8, Math.min(x, innerWidth - width - 8))}px`;
   rowMenu.style.top = `${Math.max(8, Math.min(y, innerHeight - height - 8))}px`;
-  if (byKey) (eye ? only : all).focus({ preventScroll: true });
+  if (byKey && !inView) (eye ? only : all).focus({ preventScroll: true });
   return true;
 }
 function closeRowMenu() {
   if (rowMenu.hidden) return;
-  if (rowMenu.contains(document.activeElement)) (asked.matches('summary') ? asked : asked.querySelector('.eye'))?.focus({ preventScroll: true });
+  if (asked && rowMenu.contains(document.activeElement)) (asked.matches('summary') ? asked : asked.querySelector('.eye'))?.focus({ preventScroll: true });
   rowMenu.hidden = true;
-  asked.classList.remove('asked');
+  asked?.classList.remove('asked');
 }
 function endHold() { clearTimeout(hold?.timer); hold = null; }
 document.getElementById('rm-all').addEventListener('click', () => { closeRowMenu(); showAll(); });
@@ -2781,9 +2805,11 @@ document.getElementById('tree').addEventListener('contextmenu', (e) => {
 document.getElementById('tree').addEventListener('pointerdown', (e) => {
   const row = e.target.closest('.row');
   if (e.pointerType === 'mouse' || !e.isPrimary || !row) return;
-  const { clientX: x, clientY: y } = e;
-  hold = { x, y, timer: setTimeout(() => { hold = null; lifting = openRowMenu(row, x, y); }, HOLD_MS) };
+  startHold(e, () => openRowMenu(row, e.clientX, e.clientY));
 });
+function startHold({ clientX: x, clientY: y }, open) {
+  hold = { x, y, timer: setTimeout(() => { hold = null; lifting = open(); }, HOLD_MS) };
+}
 document.addEventListener('pointermove', (e) => { if (hold && Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > HOLD_PX) endHold(); });
 document.addEventListener('pointerup', () => { endHold(); if (lifting) setTimeout(() => { lifting = false; }, HOLD_MS); });
 document.addEventListener('pointercancel', () => { endHold(); lifting = false; });
@@ -2798,7 +2824,7 @@ document.addEventListener('pointerdown', (e) => {
   if (dismissed) closeRowMenu();
 }, true);
 document.addEventListener('keydown', (e) => { byKey = true; if (e.key === 'Escape') closeRowMenu(); }, true);
-document.addEventListener('scroll', closeRowMenu, true);
+document.addEventListener('scroll', () => { if (asked) closeRowMenu(); }, true);
 window.addEventListener('resize', closeRowMenu);
 document.getElementById('side-scroll').addEventListener('click', (e) => {
   if (!e.target.closest('.row')) deselect();

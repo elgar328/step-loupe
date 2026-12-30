@@ -42,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   needs WebGL 2.
 - What the mouse is over in the view lights up, so a click takes no guessing; in a
   very large model once the mouse rests.
+- A right click in the view, or a finger held on it, offers **Hide**, **Show only
+  this** and **Show all** for the solid there, or for the selected part that holds
+  it.
 
 ### Changed
 
