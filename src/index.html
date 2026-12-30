@@ -908,7 +908,7 @@ function storedStop() {
 let hiNode = null, hiPlace = null, hiObjs = [], hiMeshes = [];
 
 function clearScene() {
-  clearHighlight(); // first: it shares buffers with what goes next
+  clearHighlight(); pressed = null; dropPicks(); lastPick = null; // first: they share buffers with what goes next
   for (const b of bodies) dropCuts(b);
   scene.remove(root);
   root.traverse(dispose);
@@ -1160,7 +1160,7 @@ function facesOf(b, [start, count], material, at) {
 function segsOf(b, [start, count], material, at) {
   const from = material === M.fallback ? b.dashed : b.lines;
   const obj = at ? linesFrom(from.userData.texture, start, count, material, at) : linesOf(from, start, count, material);
-  obj.userData.lent = true;
+  Object.assign(obj.userData, { lent: true, start });
   return obj;
 }
 // Take an object off the screen. What it draws from the body's own buffers stays: to
@@ -1194,7 +1194,7 @@ function setHidden(rows, hide, only = false) {
     touched.add(bodies[at.body]);
   }
   const lit = [hiNode, hiPlace];
-  clearHighlight();
+  clearHighlight(); dropPicks();
   for (const b of touched) cutBody(b);
   shownBox = bodies.some((b) => b.cut) ? null : modelBox;
   document.getElementById('vm-fit').disabled = bodies.every((b) => !b.cuts.length && b.at.every((_, i) => b.cut?.[i]));
@@ -1340,7 +1340,7 @@ function buildObjects(geom, wire, tints) {
       b.pts.set(d, b.p * 3);
       ranges.set(id, { type: 'point', body: k, start: b.p++, count: 1 });
     } else if (kind === KIND.face) {
-      ranges.set(id, { type: 'face', body: k, start: b.t / 3, count: tri.length / 3 });
+      ranges.set(id, { type: 'face', body: k, start: b.t / 3, count: tri.length / 3, first: b.v });
       for (let i = 0; i < tri.length; i++) b.tri[b.t++] = tri[i] + b.v;
       for (let i = 0; i < d.length; i += 6, b.v++) {
         for (let c = 0; c < 3; c++) {
@@ -2330,13 +2330,14 @@ function renderNode(node, depth, place = null) {
     addEye(sum, node, place);
     det.appendChild(sum);
     let filled = false;
-    det.addEventListener('toggle', () => {
-      if (det.open && !filled) {
-        filled = true;
-        for (const c of node.children) det.appendChild(renderNode(c, depth + 1, place));
-        showEyes();
-      }
-    });
+    det.fill = () => {
+      if (filled) return;
+      filled = true;
+      const rows = document.createDocumentFragment();
+      for (const c of node.children) rows.appendChild(renderNode(c, depth + 1, place));
+      det.appendChild(rows);
+    };
+    det.addEventListener('toggle', () => { if (det.open) { det.fill(); showEyes(); } });
     sum.addEventListener('click', (e) => {
       if (e.target.closest('.chev')) return;
       // Enter or Space on a focused row (a click with detail 0) still toggles it.
@@ -2386,6 +2387,302 @@ function buildTree(roots) {
 // empty sidebar space (not on any row) deselects.
 document.getElementById('tree').addEventListener('mouseleave', unhover);
 
+// ---- picking in the view ----
+// What is drawn round the pointer is drawn once more, as numbers in place of colours: which
+// of `picks.of` it is, which of its vertices or segments, and at which of its places. The
+// picture is ROUND CSS pixels wide, whatever the screen. It holds what shows, lit or not, as
+// it goes by `cut` and `cuts` alone, and see-through faces hide what is behind them.
+const ROUND = 17, NEAR_POINT = 6, NEAR_LINE = 4; // CSS pixels
+// { scene, groups: [{ b, at, now, matrices, objs }], of: [{ group, k, obj, start, thing }] }: a
+// group stands at the places `at`, of which `now` are drawn. null: to be made.
+let picks = null;
+let pickTarget = null, pickMaterials = null;
+const spot = new Uint32Array(ROUND * ROUND * 4);
+function pickKit() {
+  if (pickMaterials) return;
+  pickTarget = new THREE.WebGLRenderTarget(ROUND, ROUND, { format: THREE.RGBAIntegerFormat, type: THREE.UnsignedIntType, internalFormat: 'RGBA32UI', minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+  const out = `
+    uniform highp uint which;
+    flat in highp uvec2 what;
+    layout( location = 0 ) out highp uvec4 told;
+    void main() { told = uvec4( which, what, 0u ); }`;
+  const resolution = { value: new THREE.Vector2(ROUND, ROUND) };
+  const line = (from, corners) => {
+    const m = from.clone();
+    m.uniforms = { ...m.uniforms, resolution, which: { value: 0 } };
+    m.vertexShader = swapped(from.vertexShader, 'void main() {', `flat out highp uvec2 what;
+      void main() { what = ${corners ? `uvec2( gl_VertexID / ${corners}, gl_InstanceID )` : 'uvec2( gl_InstanceID, 0 )'};`);
+    m.fragmentShader = out;
+    m.dashed = false;
+    m.glslVersion = THREE.GLSL3;
+    return m;
+  };
+  const placed = (m) => { const p = line(PLACED.get(m), cornersOf(m).length); p.uniforms.segments = { value: null }; return p; };
+  pickMaterials = {
+    face: new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3, side: THREE.DoubleSide, forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: 3, polygonOffsetUnits: 3,
+      uniforms: { which: { value: 0 } },
+      vertexShader: `flat out highp uvec2 what;
+        void main() {
+          vec4 at = vec4( position, 1.0 );
+          what = uvec2( gl_VertexID, 0 );
+          #ifdef USE_INSTANCING
+            at = instanceMatrix * at;
+            what.y = uint( gl_InstanceID );
+          #endif
+          gl_Position = projectionMatrix * modelViewMatrix * at;
+        }`,
+      fragmentShader: out,
+    }),
+    edges: line(M.edges), fallback: line(M.fallback), placedEdges: placed(M.edges), placedFallback: placed(M.fallback),
+  };
+}
+function dropPicks() {
+  for (const { obj } of picks?.of || []) if (obj.isInstancedMesh) obj.dispatchEvent({ type: 'dispose' });
+  for (const m of Object.values(pickMaterials || {})) if (m.uniforms.segments) m.uniforms.segments.value = null;
+  picks = null;
+}
+// The objects to pick from share their geometry with those in the view, but have matrices of
+// their own: three.js frees those with the first object that goes.
+function makePicks() {
+  pickKit();
+  picks = { scene: new THREE.Scene(), groups: [], of: [] };
+  const add = (group, k, like, more) => {
+    const { matrices } = group, m = pickMaterials[matrices && k !== 'face' ? `placed${k[0].toUpperCase()}${k.slice(1)}` : k];
+    const obj = like.isLineSegments2 ? new LineSegments2(like.geometry, m) : new THREE.Mesh(like.geometry, m);
+    if (matrices) atPlaces(obj, matrices);
+    obj.frustumCulled = false;
+    obj.renderOrder = ORDER[k];
+    const which = picks.of.push({ group, k, obj, start: 0, thing: null, ...more }), { ends } = like.userData;
+    obj.onBeforeRender = () => {
+      m.uniforms.which.value = which;
+      if (ends) m.uniforms.segments.value = ends;
+      m.uniformsNeedUpdate = true;
+    };
+    group.objs.push(obj);
+    picks.scene.add(obj);
+  };
+  for (const b of bodies) {
+    const placed = b !== bodies[0], whole = [];
+    const stand = (at) => {
+      const matrices = placed ? new THREE.InstancedBufferAttribute(new Float32Array(at.length * 16), 16).setUsage(THREE.DynamicDrawUsage) : null;
+      const group = { b, at, now: at, matrices, objs: [] };
+      picks.groups.push(group);
+      return group;
+    };
+    b.at.forEach((_, i) => { if (!b.cut?.[i]) whole.push(i); });
+    const group = stand(whole);
+    if (whole.length) for (const [k, o] of [['face', b.mesh], ['edges', b.lines], ['fallback', b.dashed]]) if (o) add(group, k, o);
+    for (const cut of b.cuts) {
+      const group = stand(cut.at);
+      // A placed line's segments are counted from the first of all, others from the run's.
+      for (const o of cut.objs) if (o.userData.k !== 'rim') add(group, o.userData.k, o, { start: (!placed && o.userData.start) || 0 });
+    }
+    const meshes = b.things.filter((t) => t.mesh?.visible);
+    if (meshes.length) { const all = stand([0]); for (const t of meshes) add(all, 'face', t.mesh, { thing: t }); }
+  }
+}
+// Draw what is round (x, y), in CSS pixels from the canvas's corner, into `spot`.
+const PICK_BALL = new THREE.Sphere(), PICK_FRUSTUM = new THREE.Frustum(), PICK_AT = new THREE.Matrix4();
+function drawSpot(x, y) {
+  if (!picks) makePicks();
+  const cam = camera.clone(), gl = renderer.getContext();
+  cam.setViewOffset(view.clientWidth, view.clientHeight, x - ROUND / 2, y - ROUND / 2, ROUND, ROUND);
+  cam.updateMatrixWorld();
+  PICK_FRUSTUM.setFromProjectionMatrix(PICK_AT.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
+  for (const g of picks.groups) {
+    if (!g.matrices) continue;
+    // Only the places near the pointer: most of a large model is elsewhere.
+    const { matrices, corners: [lo, hi] } = g.b, mid = lo.map((v, i) => (v + hi[i]) / 2), far = Math.hypot(...lo.map((v, i) => hi[i] - v)) / 2;
+    g.now = g.at.filter((i) => {
+      PICK_AT.fromArray(matrices, i * 16);
+      PICK_BALL.center.fromArray(mid).applyMatrix4(PICK_AT);
+      PICK_BALL.radius = far * PICK_AT.getMaxScaleOnAxis();
+      return PICK_FRUSTUM.intersectsSphere(PICK_BALL);
+    });
+    g.now.forEach((i, n) => g.matrices.array.set(matrices.subarray(i * 16, i * 16 + 16), n * 16));
+    g.matrices.clearUpdateRanges(); g.matrices.addUpdateRange(0, g.now.length * 16); g.matrices.needsUpdate = true;
+    for (const o of g.objs) o.count = g.now.length;
+  }
+  for (const p of picks.of) p.obj.visible = p.group.now.length > 0 && (look() !== LINES || p.k !== 'face' || !!p.thing);
+  const { autoClear } = renderer;
+  renderer.setRenderTarget(pickTarget);
+  renderer.autoClear = false;
+  renderer.clear(false, true, false);
+  gl.clearBufferuiv(gl.COLOR, 0, new Uint32Array(4));
+  renderer.render(picks.scene, cam);
+  gl.readPixels(0, 0, ROUND, ROUND, gl.RGBA_INTEGER, gl.UNSIGNED_INT, spot);
+  renderer.setRenderTarget(null);
+  renderer.autoClear = autoClear;
+  return cam;
+}
+// The render id of the face or edge that holds a vertex or segment of a body. Each body has
+// the first ones of its faces and edges in order, made when the first is asked for.
+function idAt(b, k, i) {
+  if (!b.firsts) {
+    for (const b of bodies) b.firsts = { face: [], edges: [], fallback: [] };
+    for (const [id, r] of ranges) {
+      if (r.count && r.type !== 'point') bodies[r.body].firsts[r.type === 'face' ? 'face' : r.fallback ? 'fallback' : 'edges'].push([r.type === 'face' ? r.first : r.start, id]);
+    }
+    for (const { firsts } of bodies) for (const list of Object.values(firsts)) list.sort((p, q) => p[0] - q[0]);
+  }
+  const list = b.firsts[k];
+  let lo = 0, hi = list.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (list[mid][0] <= i) lo = mid; else hi = mid - 1; }
+  return list[lo][1];
+}
+// The way down the tree from `node` to the one `is` it, both in it.
+function wayDown(node, is, seen = new Set()) {
+  if (is(node)) return [node];
+  if (seen.has(node)) return null;
+  seen.add(node);
+  for (const c of node.children || []) {
+    const way = wayDown(c, is, seen);
+    if (way) return [node, ...way];
+  }
+  return null;
+}
+// What is under (x, y): { thing, place, way }, the way from the thing down to the vertex,
+// edge or face. null: nothing.
+function pickAt(x, y) {
+  if (!renderer.capabilities.isWebGL2 || !bodies.length || renderer.getContext().isContextLost()) return null;
+  const cam = drawSpot(x, y), mid = ROUND >> 1, found = [];
+  for (let j = 0; j < ROUND; j++) for (let i = 0; i < ROUND; i++) {
+    const o = (j * ROUND + i) * 4;
+    if (spot[o]) found.push([Math.hypot(i - mid, j - mid), o]);
+  }
+  found.sort((p, q) => p[0] - q[0]);
+  const seen = new Set(), lines = [], faces = [];
+  for (const [far, o] of found) {
+    const { group: { b, now }, k, start, thing } = picks.of[spot[o] - 1], place = b.at[now[spot[o + 2]]];
+    const line = k === 'edges' || k === 'fallback';
+    const id = thing ? thing.node.id : idAt(b, k, spot[o + 1] + start), key = `${id} ${place.body} ${place.at}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    (line ? lines : faces).push({ far, b, k, id, place, thing: thing || thingOf(b, k, id, place) });
+  }
+  // The way to an edge goes by a face in sight here, if one has it.
+  const down = (hit, is) => {
+    for (const f of faces) {
+      if (f.thing !== hit.thing || f.place !== hit.place || f.id === hit.thing.node.id) continue;
+      const to = wayDown(hit.thing.node, (n) => n.id === f.id), on = wayDown(to.at(-1), is);
+      if (on) return [...to, ...on.slice(1)];
+    }
+    return wayDown(hit.thing.node, is);
+  };
+  let best = null;
+  for (const hit of lines) {
+    if (hit.far > NEAR_POINT) break;
+    if (!longOnScreen(hit, cam)) continue;
+    const edge = down(hit, (n) => n.id === hit.id);
+    for (const v of edge.at(-1).children || []) {
+      const r = ranges.get(v.id);
+      if (r?.type !== 'point') continue;
+      const at = new THREE.Vector3().fromArray(hit.b.pts, r.start * 3).applyMatrix4(PICK_AT.fromArray(hit.b.matrices, hit.place.at * 16)).project(cam);
+      const far = Math.hypot(at.x, at.y) * ROUND / 2;
+      if (Math.abs(at.z) <= 1 && far <= NEAR_POINT && !(best?.far <= far)) best = { far, thing: hit.thing, place: hit.place, way: [...edge, v] };
+    }
+  }
+  if (best) return best;
+  if (lines[0]?.far <= NEAR_LINE) return { ...lines[0], way: down(lines[0], (n) => n.id === lines[0].id) };
+  if (faces[0]?.far === 0) return { ...faces[0], way: wayDown(faces[0].thing.node, (n) => n.id === faces[0].id) };
+  return null;
+}
+// Is an edge longer on screen than a vertex reaches across? The ends of shorter ones would
+// leave nothing else of a small part to pick.
+function longOnScreen({ b, k, id, place }, cam) {
+  const { start, count } = ranges.get(id), src = k === 'edges' ? b.segs : b.fall, step = b.wide / 2;
+  const m = PICK_AT.fromArray(b.matrices, place.at * 16), at = [new THREE.Vector3(), new THREE.Vector3()];
+  for (let i = start, sum = 0; i < start + count; i++) {
+    at.forEach((v, j) => v.fromArray(src, i * b.wide + j * step).applyMatrix4(m).project(cam));
+    sum += Math.hypot(at[0].x - at[1].x, at[0].y - at[1].y) * ROUND / 2;
+    if (sum > 2 * NEAR_POINT) return true;
+  }
+  return false;
+}
+function thingOf(b, k, id, place) {
+  const { start } = ranges.get(id), runs = { face: 'faces', edges: 'segs', fallback: 'dashes' }[k];
+  return b.things.find((t) => !place.hidden.has(t.node) && t[runs].some(([s, n]) => s <= start && start < s + n));
+}
+// The rows that lead to what was picked, from the top: [{ node, place }].
+function rowsTo({ thing, place, way }) {
+  const go = (node, at) => {
+    const here = placeOf(node, at);
+    if (THING.has(node.kind)) return node === thing.node && (here || HOME) === place ? [{ node, place: here }] : null;
+    for (const c of node.children || []) { const down = go(c, here); if (down) return [{ node, place: here }, ...down]; }
+    return null;
+  };
+  for (const r of treeRoots) {
+    const down = go(r, null);
+    if (down) return [...down, ...way.slice(1).map((node) => ({ node, place: down.at(-1).place }))];
+  }
+  return [];
+}
+// Open the tree as far as the last of `rows`; returns its row.
+function openTo(rows) {
+  let el = document.getElementById('tree').children[treeRoots.indexOf(rows[0].node)];
+  for (let i = 1; i < rows.length; i++) {
+    el.fill(); el.open = true; // the event comes later
+    el = el.children[1 + rows[i - 1].node.children.indexOf(rows[i].node)];
+  }
+  showEyes();
+  return el.matches('details') ? el.firstChild : el;
+}
+function bringInSight(row) {
+  const box = document.getElementById('side-scroll').getBoundingClientRect(), { top, bottom } = row.getBoundingClientRect();
+  if (top < box.top || bottom > box.bottom) document.getElementById('side-scroll').scrollTop += (top + bottom - box.top - box.bottom) / 2;
+}
+// A click selects what is under it, and one more on the same thing what holds that: the
+// solid, then the parts it is in, and after the last the thing itself again.
+let lastPick = null; // { leaf, place, steps, at, row }
+function clickAt(x, y) {
+  const hit = pickAt(x, y);
+  if (!hit) { lastPick = null; deselect(); return; }
+  const leaf = hit.way.at(-1);
+  if (lastPick?.leaf === leaf && lastPick.place === hit.place && lastPick.row === selRow) lastPick.at = (lastPick.at + 1) % lastPick.steps.length;
+  else {
+    const rows = rowsTo(hit), n = rows.length - hit.way.length;
+    const steps = [rows, rows.slice(0, n + 1), ...rows.slice(0, n).map((r, i) => (isPart(r.node) ? rows.slice(0, i + 1) : null)).filter(Boolean).reverse()];
+    if (hit.way.length === 1) steps.shift();
+    lastPick = { leaf, place: hit.place, steps, at: 0, row: null };
+  }
+  selectWay(lastPick.steps[lastPick.at]);
+  lastPick.row = selRow;
+}
+function selectWay(rows) {
+  const row = openTo(rows), { node, place } = rows.at(-1);
+  selectRow(row, node, place);
+  bringInSight(row);
+}
+
+const canvas = renderer.domElement;
+const onCanvas = (e, fn) => { const { left, top } = canvas.getBoundingClientRect(); fn(e.clientX - left, e.clientY - top); };
+const TAP = 4, TAP_TOUCH = 10; // CSS pixels a press may move and still be a click
+let pressed = null; // what a click may come of: { id, x, y, far }
+// Once moved too far it is a drag, wherever it ends.
+function stillPressed(e) {
+  if (pressed && Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) > pressed.far) pressed = null;
+  return pressed;
+}
+canvas.addEventListener('pointerdown', (e) => {
+  const again = !e.isPrimary; // a second finger
+  pressed = null;
+  // A press that closes a menu does no more than that, and one with a key moves the view.
+  if (again || dismissed || !renderer.capabilities.isWebGL2 || !document.getElementById('vm-panel').hidden) return;
+  if (e.button || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  pressed = { id: e.pointerId, x: e.clientX, y: e.clientY, far: e.pointerType === 'mouse' ? TAP : TAP_TOUCH };
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (pressed?.id === e.pointerId) stillPressed(e);
+});
+canvas.addEventListener('click', (e) => {
+  if (!stillPressed(e)) return;
+  pressed = null;
+  onCanvas(e, clickAt);
+});
+canvas.addEventListener('pointercancel', () => { pressed = null; });
+canvas.addEventListener('webglcontextlost', dropPicks);
+
 // ---- the menu of a row ----
 // By a right click, the keyboard, or a finger held on the row, as Safari on iOS tells a
 // page of no other. Where there is nothing to do, the browser's own menu shows.
@@ -2394,6 +2691,7 @@ const HOLD_MS = 500, HOLD_PX = 10;
 let asked = null;   // the row whose menu is open, or was last
 let byKey = false;  // the last thing pressed was a key
 let hold = null;    // a finger on a row, its menu not yet open: { timer, x, y }
+let dismissed = false; // this press closed the menu
 let lifting = false; // a finger opened the menu; the click its lifting may give means nothing
 function openRowMenu(row, x, y) {
   const eye = eyes.find((e) => e.row === row), some = bodies.some((b) => b.cut);
@@ -2444,7 +2742,8 @@ document.addEventListener('click', (e) => {
 }, true);
 document.addEventListener('pointerdown', (e) => {
   endHold(); lifting = byKey = false; // ahead of the tree's own: a second finger ends a hold
-  if (!rowMenu.contains(e.target)) closeRowMenu();
+  dismissed = !rowMenu.hidden && !rowMenu.contains(e.target);
+  if (dismissed) closeRowMenu();
 }, true);
 document.addEventListener('keydown', (e) => { byKey = true; if (e.key === 'Escape') closeRowMenu(); }, true);
 document.addEventListener('scroll', closeRowMenu, true);

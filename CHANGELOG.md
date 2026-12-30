@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of **Fit to view**. Opening a file shows everything.
 - A right click on a row of the tree, or a finger held on it, offers **Show only
   this** and **Show all**.
+- A click in the view selects the vertex, edge or face there, and its row in the
+  tree. Another click on the same one takes the solid it belongs to, then the
+  parts that hold the solid. A click beside the model selects nothing. This
+  needs WebGL 2.
 
 ### Changed
 
