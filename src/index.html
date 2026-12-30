@@ -1933,7 +1933,7 @@ function setPlanes() {
   if (camera === ortho) {
     ortho.near = size / 100; ortho.far = Math.max(size * 1000, all * 10, 2 * orthoRoom() + all);
   } else {
-    persp.near = Math.max(size / 100, Math.min(camera.position.distanceTo(controls.target) / 200, all / 100));
+    persp.near = Math.max(size / 100, Math.min(camera.position.distanceTo(controls.target) / 100, all / 100));
     persp.far = all * 1000;
   }
 }
