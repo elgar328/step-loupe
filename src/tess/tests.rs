@@ -1780,6 +1780,39 @@ fn nets_of_a_high_degree() {
     }
 }
 
+/// All the places nearest to the first point lie in a span that is next to nothing,
+/// and the point at the other end of the surface.
+#[test]
+fn a_short_span_draws_no_point_away() {
+    let start = [[0.02, -0.02], [0.013, -0.013], [0.007, -0.007]];
+    let bend = [[0.0, 0.0], [-20.0, 20.0], [20.0, 20.0], [2.0, 0.0]];
+    let sheet = NurbsSurface {
+        degree_u: 3,
+        degree_v: 1,
+        control_points: start
+            .iter()
+            .chain(&bend)
+            .map(|c| [0.0, 1.0].map(|z| [c[0], c[1], z]).to_vec())
+            .collect(),
+        weights: vec![vec![1.0; 2]; 7],
+        knots_u: [[-0.006; 4].as_slice(), &[0.0; 3], &[1.0; 4]].concat(),
+        knots_v: vec![0.0, 0.0, 1.0, 1.0],
+    };
+    let at = |t: f64| {
+        let s = 1.0 - t;
+        let by = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+        [0, 1].map(|k| bend.iter().zip(by).map(|(c, b)| c[k] * b).sum::<f64>())
+    };
+    let n = 400;
+    let line: Vec<[f64; 2]> = (0..=n).map(|i| at(f64::from(i) / f64::from(n))).collect();
+    let long = |w: &[[f64; 2]]| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+    let want: f64 = line.windows(2).map(long).sum();
+    let side = |z: f64| line.iter().map(move |c| [c[0], c[1], z]);
+    let lp: Vec<P3> = side(0.0).rev().chain(side(1.0)).collect();
+    let got = area(&fill(&net(sheet, 0.0), &[lp], 0.0).unwrap());
+    assert!((got / want - 1.0).abs() < 1e-3, "{got}, not {want}");
+}
+
 /// A square tube keeps all four edges sharp, the one where its parameter starts too.
 #[test]
 fn creases_where_a_net_closes() {

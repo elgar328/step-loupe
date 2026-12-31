@@ -14,6 +14,8 @@ const JOINED: f64 = 1e-4;
 /// Newton's result is taken when it is this close, by the face's size; else the
 /// whole surface is searched.
 const NEAR: f64 = 1e-4;
+/// The most places a point is searched from before it is given up.
+const APART: usize = 20;
 /// How far from a crease its two sides are cut, by the length across it.
 const BESIDE: f64 = 1e-4;
 /// Two boundary points this much further apart on the surface than in space, by the
@@ -427,6 +429,30 @@ impl Net {
         })
     }
 
+    /// The same from the seeds nearer to `p` than those beside them. A short span's
+    /// seeds lie so close together that the nearest ones may be all its own.
+    fn search_apart(&self, p: P3, seeds: &[([f64; 2], P3)], closed: [bool; 2]) -> Option<Spot> {
+        let first = seeds.first()?.0[0];
+        let row = seeds.iter().take_while(|s| s.0[0] == first).count();
+        let far: Vec<f64> = seeds.iter().map(|s| norm(sub(s.1, p))).collect();
+        let low = |i: usize| {
+            let at = i % row;
+            let nearer = |j: usize| far[j] < far[i];
+            !(at > 0 && nearer(i - 1)
+                || at + 1 < row && nearer(i + 1)
+                || i >= row && nearer(i - row)
+                || i + row < far.len() && nearer(i + row))
+        };
+        let mut from: Vec<usize> = (0..far.len()).filter(|&i| low(i)).collect();
+        from.sort_by(|&i, &j| far[i].total_cmp(&far[j]));
+        from.truncate(APART);
+        let found = from.iter().map(|&i| {
+            let t = seeds[i].0;
+            self.nearest(p, t, self.at(t), closed)
+        });
+        found.min_by(|s, t| norm(s.off).total_cmp(&norm(t.off)))
+    }
+
     /// Points along the side where parameter `k` starts or ends.
     fn side(&self, k: usize, end: usize) -> Vec<P3> {
         let [lo, hi] = self.range(1 - k);
@@ -618,6 +644,9 @@ impl Finder<'_> {
             let other = self.net.search(p, &self.seeds, self.closed);
             if best.is_none_or(|b| norm(other.off) < 0.5 * norm(b.off)) {
                 best = Some(other);
+            }
+            if best.is_none_or(|b| norm(b.off) > self.off) {
+                best = self.net.search_apart(p, &self.seeds, self.closed);
             }
         }
         match best {
