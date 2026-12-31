@@ -166,7 +166,7 @@ dependencies = [
 [[package]]
 name = "step-io"
 version = "0.4.1-dev"
-source = "git+https://github.com/elgar328/step-io?rev=b2d101ee001ef6b9839e51ebb0be9ba8dd3b758f#b2d101ee001ef6b9839e51ebb0be9ba8dd3b758f"
+source = "git+https://github.com/elgar328/step-io?rev=c7fd07a3d01f17eaa90f51f72a666b69d5071c8c#c7fd07a3d01f17eaa90f51f72a666b69d5071c8c"
 dependencies = [
  "logos",
  "memchr",

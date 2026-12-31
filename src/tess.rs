@@ -129,6 +129,8 @@ const OFF: f64 = 1e-2;
 /// How far a loop may miss the surface or its own next edge, by its size: files are
 /// written to an accuracy that is much to a small loop.
 pub const LOOSE: f64 = 5e-2;
+/// The highest degree of a curve or a surface: step-io's `to_nurbs` gives no higher.
+pub const MOST_DEGREE: usize = 60;
 /// But no more than this by the radius the surface turns with: a long loop on a thin
 /// rod would otherwise miss the rod altogether.
 const BEND: f64 = 0.2;

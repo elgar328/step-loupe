@@ -1737,6 +1737,49 @@ fn refuses_nets_without_a_range() {
     assert!(go(&again, 0.0).is_ok_and(|a| a.is_finite()));
 }
 
+/// The highest degree there is, along either parameter, and one more.
+#[test]
+fn nets_of_a_high_degree() {
+    let go = |degree: usize, turned: bool| {
+        // A sheet bent to the parabola z = x^2, whose x is the parameter.
+        let n = degree as f64;
+        let row = |x: f64| {
+            let bent = |i: f64| i * (i - 1.0) / (n * (n - 1.0));
+            let at = |i: usize| [i as f64 / n, x, bent(i as f64)];
+            (0..=degree).map(at).collect::<Vec<P3>>()
+        };
+        let sheet = NurbsSurface {
+            degree_u: 1,
+            degree_v: degree,
+            control_points: vec![row(0.0), row(1.0)],
+            weights: vec![vec![1.0; degree + 1]; 2],
+            knots_u: vec![0.0, 0.0, 1.0, 1.0],
+            knots_v: unclamped(degree + 1, degree),
+        };
+        let sheet = if turned { swapped(&sheet) } else { sheet };
+        let side = |y: f64| {
+            (0..=64)
+                .map(move |i| f64::from(i) / 64.0)
+                .map(move |x| [x, y, x * x])
+        };
+        let lp: Vec<P3> = side(0.0).chain(side(1.0).rev()).collect();
+        fill(&net(sheet, 0.0), &[lp], 0.0).map(|m| area(&m))
+    };
+    // The length of the parabola.
+    let want = 0.5 * 5f64.sqrt() + 0.25 * 2f64.asinh();
+    for turned in [false, true] {
+        for degree in [25, 26, 29, MOST_DEGREE] {
+            let got = go(degree, turned).unwrap();
+            assert!(
+                (got / want - 1.0).abs() < 1e-3,
+                "{degree}: {got}, not {want}"
+            );
+        }
+        let more = go(MOST_DEGREE + 1, turned);
+        assert_eq!(more.err(), Some(Unfilled::Surface));
+    }
+}
+
 /// A square tube keeps all four edges sharp, the one where its parameter starts too.
 #[test]
 fn creases_where_a_net_closes() {

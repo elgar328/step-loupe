@@ -1726,7 +1726,7 @@ impl<'a> FaceReader<'a> {
         });
         let points: Vec<P3> = points.collect::<Option<_>>()?;
         let degree = usize::try_from(curve.degree).ok()?;
-        if degree > CURVE_MAX_DEGREE {
+        if degree > tess::MOST_DEGREE {
             return None;
         }
         // As many knots as the points call for, whatever the file says.
@@ -1927,7 +1927,6 @@ fn start_at(line: Vec<P3>, at: P3) -> (Vec<P3>, f64) {
 const CURVE_FLATNESS: f64 = 0.01; // chord deviation / chord (~4.6° of arc per segment)
 const CURVE_SAG: f64 = 2.5e-5; // chord deviation / model size
 const CURVE_MAX_DEPTH: u32 = 9; // ≤ 2^9 segments per span — a safety cap
-const CURVE_MAX_DEGREE: usize = 25; // step-io's to_nurbs gives degrees 1–25
 
 /// Every edge's curve as a NURBS, by edge, and the diagonal of the box around
 /// every curve's control points, which holds every curve drawn (0 when there
@@ -2011,7 +2010,7 @@ fn short_edge(edge: &Edge<'_>) -> Option<NurbsCurve> {
 
 fn tessellate_nurbs(cp: &[[f64; 3]], w: &[f64], u: &[f64], p: usize, sag: f64) -> Vec<[f64; 3]> {
     let n = cp.len();
-    if n == 0 || w.len() != n || u.len() < n + p + 1 || p > CURVE_MAX_DEGREE {
+    if n == 0 || w.len() != n || u.len() < n + p + 1 || p > tess::MOST_DEGREE {
         return cp.to_vec();
     }
     // Bail unless the knot span is strictly positive (partial_cmp also bails on NaN).
@@ -2031,7 +2030,12 @@ fn tessellate_nurbs(cp: &[[f64; 3]], w: &[f64], u: &[f64], p: usize, sag: f64) -
         if b.partial_cmp(&a) != Some(std::cmp::Ordering::Greater) {
             continue;
         }
-        let eval = |t: f64| eval_span(cp, w, u, p, j, t);
+        // Room for no more than the degree takes: this is done for every point.
+        let eval = |t: f64| match p {
+            0..=3 => eval_span::<4>(cp, w, u, p, j, t),
+            4..=25 => eval_span::<26>(cp, w, u, p, j, t),
+            _ => eval_span::<{ tess::MOST_DEGREE + 1 }>(cp, w, u, p, j, t),
+        };
         let pa = match out.last() {
             Some(&q) => q,
             None => {
@@ -2114,9 +2118,16 @@ fn point_segment_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
 
 /// The point at `t` of the curve's piece on knot span `j` (`u[j] <= t <=
 /// u[j + 1]`), by de Boor's algorithm on the span's `p + 1` control points in
-/// homogeneous coordinates.
-fn eval_span(cp: &[[f64; 3]], w: &[f64], u: &[f64], p: usize, j: usize, t: f64) -> [f64; 3] {
-    let mut d = [[0.0f64; 4]; CURVE_MAX_DEGREE + 1];
+/// homogeneous coordinates; there is room for degree `N - 1`.
+fn eval_span<const N: usize>(
+    cp: &[[f64; 3]],
+    w: &[f64],
+    u: &[f64],
+    p: usize,
+    j: usize,
+    t: f64,
+) -> [f64; 3] {
+    let mut d = [[0.0f64; 4]; N];
     for (i, di) in d.iter_mut().enumerate().take(p + 1) {
         let (c, wi) = (cp[j - p + i], w[j - p + i]);
         *di = [c[0] * wi, c[1] * wi, c[2] * wi, wi];
@@ -2708,6 +2719,27 @@ END-ISO-10303-21;
         assert!(quarter(0.15, 0.).is_ok());
         assert_eq!(quarter(0.3, 0.).err(), Some("gap in the boundary"));
         assert!(quarter(0., 0.3).is_ok());
+    }
+
+    /// A curve of the highest degree there is, and its control points past that.
+    #[test]
+    fn curves_of_a_high_degree() {
+        let go = |degree: usize| {
+            let n = degree as f64;
+            let bent = |i: f64| i * (i - 1.0) / (n * (n - 1.0));
+            let points: Vec<P3> = (0..=degree)
+                .map(|i| [i as f64 / n, bent(i as f64), 0.0])
+                .collect();
+            let knots = [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
+            let line = tessellate_nurbs(&points, &vec![1.0; degree + 1], &knots, degree, 1e-5);
+            // Its points are on the parabola, the control points beside it.
+            let off = |p: &P3| (p[1] - p[0] * p[0]).abs();
+            line.iter().map(off).fold(0.0, f64::max)
+        };
+        for degree in [25, 26, 29, tess::MOST_DEGREE] {
+            assert!(go(degree) < 1e-12, "{degree}: {}", go(degree));
+        }
+        assert!(go(tess::MOST_DEGREE + 1) > 1e-3);
     }
 
     /// A curve that is next to nothing gives way to a straight line, one that goes

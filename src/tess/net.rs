@@ -3,12 +3,11 @@
 
 use super::{
     add, dot, extent, lerp, mul, norm, slack, step, sub, Raw, Unfilled, AT_APEX, INNER, INNER_SAG,
-    LINE_STEP, MOST, OFF, P3, STEP, TURN,
+    LINE_STEP, MOST, MOST_DEGREE, OFF, P3, STEP, TURN,
 };
 use std::collections::HashMap;
 use step_io::scene::NurbsSurface;
 
-const MOST_DEGREE: usize = 25;
 /// The ends of a direction this close are one line, and a side no longer than this is
 /// a point: by the size of the face or of the surface, whichever is smaller.
 const JOINED: f64 = 1e-4;
@@ -258,10 +257,10 @@ impl Net {
 
     fn basis_at(&self, t: [f64; 2], bent: bool) -> Jet {
         // Nearly every surface has a low degree, which takes a fraction of the time.
-        let sum = if self.degree[0].max(self.degree[1]) <= 3 {
-            self.sums::<5>(t, bent)
-        } else {
-            self.sums::<{ MOST_DEGREE + 2 }>(t, bent)
+        let sum = match self.degree[0].max(self.degree[1]) {
+            0..=3 => self.sums::<5>(t, bent),
+            4..=25 => self.sums::<27>(t, bent),
+            _ => self.sums::<{ MOST_DEGREE + 2 }>(t, bent),
         };
         // The quotient rule.
         let w = 1.0 / sum[0][3];
