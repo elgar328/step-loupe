@@ -128,12 +128,8 @@
     .step.now .bar.flow i { width: 100%; animation: glow .9s ease-in-out infinite alternate; }
   }
 
-  /* in the view's corner: that a part of the model is left out, and how many faces
-     have no inside drawn */
-  #notes {
-    position: absolute; left: 12px; right: 12px; bottom: 10px; pointer-events: none;
-    font-size: 11.5px; color: var(--muted);
-  }
+  /* in the view's corner: that a part of the model is left out */
+  #notes { position: absolute; left: 12px; right: 12px; bottom: 10px; pointer-events: none; }
   #cut {
     width: fit-content; margin-bottom: 4px; padding: 5px 10px; border-radius: 8px;
     font-size: 13px; color: var(--error); background: #1c2027e6;
@@ -262,7 +258,7 @@
   }
   .row:hover, .row.asked { background: var(--row-hover); }
   .row.sel { background: var(--row-sel); }
-  /* read-only info rows (report/header) don't act selectable, but still light up */
+  /* info rows (report/header) don't act selectable, but still light up */
   .row.info { cursor: default; }
 
   /* chevron: a CSS triangle in a fixed-width slot; leaves reserve the slot */
@@ -442,7 +438,6 @@
     </div>
     <div id="notes">
       <div id="cut" hidden>Only part of the model is shown: it is too large</div>
-      <div id="unfilled" hidden></div>
     </div>
     <div id="vm">
       <button type="button" id="vm-btn" title="View settings" aria-label="View settings" aria-expanded="false" aria-controls="vm-panel"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sliders-horizontal"/></svg></button>
@@ -904,7 +899,6 @@ let ranges = new Map();
 // { body, at }. Every place lists the same nodes, so a node there means nothing without it.
 let places = new Map();
 let HOME = { body: 0, at: 0, hidden: new Set() }; // the place of all that stands once
-let faceCount = [0, 0]; // the file's faces, and how many of them are filled
 // The stops of the transparency slider, from solid faces to lines alone: how opaque the
 // faces are, and the selected ones over them. They lie closer at the clear end, as faces
 // behind one another add up: two at 0.5 hide 75%. Between that and solid, faces showing
@@ -931,7 +925,7 @@ function clearScene() {
   root = new THREE.Group(); scene.add(root);
   ranges.clear(); places.clear();
   HOME = { body: 0, at: 0, hidden: new Set() }; eyes = [];
-  bodies = []; faceCount = [0, 0];
+  bodies = [];
   showFaces();
   document.getElementById('cut').hidden = true;
   modelBox = shownBox = NO_FIT; treeRoots = []; eyeCounts = null;
@@ -960,9 +954,6 @@ function showFaces() {
   LOOK.solid.value = on && !clear ? 1 : 0;
   showBase();
   for (const o of hiObjs) o.visible = shows(o);
-  const [all, filled] = faceCount, note = document.getElementById('unfilled');
-  note.hidden = !on || filled === all;
-  note.textContent = `${num(all - filled)} of ${num(all)} ${all === 1 ? 'face' : 'faces'} not filled`;
   // With faces at 0, a face without edges has nothing to light up.
   dimRest(hiMeshes.length > 0 || hiObjs.some((o) => o.visible));
   redraw();
@@ -2405,16 +2396,21 @@ function esc(s) {
 
 let selRow = null;  // selected .row element (sticky single selection)
 let selNode = null, selPlace = null; // selected node and its place — drives the 3D highlight when not hovering
+let selTwin = null; // the row of the report that selected it, if one did
+function clearRow() {
+  for (const row of [selRow, selTwin]) row?.classList.remove('sel');
+  selRow = selTwin = null;
+}
 function selectRow(rowEl, node, place) {
-  if (selRow) selRow.classList.remove('sel');
+  clearRow();
   selRow = rowEl; rowEl.classList.add('sel');
   selNode = node; selPlace = place;
   selectNode(node, place);
   showDetail(node);
 }
 function deselect() {
-  if (selRow) selRow.classList.remove('sel');
-  selRow = null; selNode = selPlace = null;
+  clearRow();
+  selNode = selPlace = null;
   clearHighlight();
   clearDetail();
 }
@@ -2803,6 +2799,16 @@ function rowsTo({ thing, place, way }) {
   }
   return [];
 }
+// The same down to the first place of a node, wherever in the tree it is.
+function rowsDown(node) {
+  const seen = new Set();
+  for (const r of treeRoots) {
+    const way = wayDown(r, (n) => n === node, seen);
+    let place = null;
+    if (way) return way.map((node) => ({ node, place: place = placeOf(node, place) }));
+  }
+  return null;
+}
 // Open the tree as far as the last of `rows`; returns its row.
 function openTo(rows) {
   let el = document.getElementById('tree').children[treeRoots.indexOf(rows[0].node)];
@@ -3015,7 +3021,8 @@ document.getElementById('side-scroll').addEventListener('mouseover', (e) => {
 
 // ---- report / header panels (same native primitives, read-only) ----
 // These are info panels: rows expand/collapse but never select or touch the 3D
-// view (no click->selectNode handler; `.info` styling shows a default cursor).
+// view (no click->selectNode handler; `.info` styling shows a default cursor), save
+// the faces the report lists as not filled.
 const metaPad = (depth) => `padding-left:${4 + depth * 14}px`;
 
 // A collapsible info section (closed by default). Append children to it.
@@ -3049,7 +3056,7 @@ function textRow(s, depth) {
 const num = (n) => Number(n).toLocaleString('en-US');
 
 // A nested "title (n)" section listing up to CAP rendered items.
-function subSection(title, items, depth, render) {
+function subSection(title, items, depth, render, count = items.length) {
   const CAP = 500;
   // Empty: a muted, non-expandable row showing "(0)" so the category is always
   // visible (0 vs. hidden reads unambiguously).
@@ -3060,18 +3067,57 @@ function subSection(title, items, depth, render) {
     row.innerHTML = `<span class="chev leaf"></span><div class="node-content"><div class="node-title"><span class="label">${esc(title)} (0)</span></div></div>`;
     return row;
   }
-  const sec = infoSection('meta-sub', `${title} (${num(items.length)})`, depth);
+  const sec = infoSection('meta-sub', `${title} (${num(count)})`, depth);
   items.slice(0, CAP).forEach(x => sec.appendChild(render(x, depth + 1)));
   if (items.length > CAP) sec.appendChild(textRow(`… ${num(items.length - CAP)} more`, depth + 1));
   return sec;
 }
 
-function showReport(r, warnings) {
+// The faces without an inside, by why, the most first and this viewer's own limits last.
+// One between two copies of a line has nothing to fill.
+const LIMIT = 'limit of this viewer';
+function unfilledFaces(nodes) {
+  const by = new Map();
+  for (const node of nodes) {
+    const why = node?.kind === 'Face' && node.meta.find(([k]) => k === 'filled')?.[1].slice('no ('.length, -1);
+    if (!why || why === 'no area') continue;
+    if (!by.has(why)) by.set(why, []);
+    by.get(why).push(node);
+  }
+  return [...by].sort(([a, p], [b, q]) => a.startsWith(LIMIT) - b.startsWith(LIMIT) || q.length - p.length);
+}
+// A row that selects its face, there and in the tree, which opens as far. The list stays
+// in sight.
+function unfilledRow(node, depth) {
+  const row = document.createElement('div'), gap = node.meta.find(([k]) => k === 'gap');
+  row.className = 'row k-Face';
+  row.setAttribute('style', metaPad(depth));
+  row.innerHTML = rowInner(node, { chevron: false });
+  row.tabIndex = 0; row.role = 'button'; // the tree's rows of faces are open to keys too
+  row.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault(); // Space would scroll
+    if (!e.repeat) row.click();
+  });
+  if (gap) row.querySelector('.node-content').insertAdjacentHTML('beforeend', `<div class="metaline"><span class="mk">${esc(gap[1])}</span></div>`);
+  row.addEventListener('click', () => {
+    if (row === selTwin) return deselect();
+    const rows = rowsDown(node);
+    if (!rows) return;
+    selectRow(openTo(rows), node, rows.at(-1).place);
+    selTwin = row; row.classList.add('sel');
+  });
+  return row;
+}
+
+function showReport(r, warnings, nodes, [all, filled]) {
   const el = document.getElementById('report');
   el.innerHTML = '';
   if (!r) return;
   const drops = r.dropped;
-  const root = infoSection('meta-root', 'Report', 0);
+  const root = infoSection('meta-root', 'Report', 0), unfilled = unfilledFaces(nodes);
+  const count = unfilled.reduce((sum, [, faces]) => sum + faces.length, 0);
+  if (count) root.querySelector('.label').insertAdjacentHTML('afterend', `<span class="none">${num(count)} ${count === 1 ? 'face' : 'faces'} not filled</span>`);
   // Provenance counts, one per line. `dropped` is not repeated here — its count
   // shows in the "dropped (N)" section title below.
   root.appendChild(kvRow('input', num(r.n_in), 1));
@@ -3083,6 +3129,9 @@ function showReport(r, warnings) {
   root.appendChild(subSection('kept nonstandard', r.nonstandard, 1, ([id, note], d) => kvRow('#' + id, note, d)));
   root.appendChild(subSection('parse warnings', r.parse_warnings, 1, (s, d) => textRow(s, d)));
   root.appendChild(subSection('warnings', warnings, 1, (s, d) => textRow(s, d)));
+  const list = subSection('faces not filled', unfilled, 1, ([why, faces], d) => subSection(why, faces, d, unfilledRow), count);
+  if (all - filled > count) list.firstChild.after(textRow(`${num(all - filled)} with each place of a repeated part counted`, 2));
+  root.appendChild(list);
   el.appendChild(root);
 }
 function showUnits(units) {
@@ -3169,11 +3218,11 @@ async function loadBlob(blob, up = 'y', fetched = false) {
   }
   openMenu(false); closeRowMenu();
   showHeader(out.header || {});
-  showReport(out.report, out.warnings || []);
+  showReport(out.report, out.warnings || [], out.nodes || [], out.faces || [0, 0]);
   showUnits(out.units || []);
   const tree = document.getElementById('tree');
   tree.innerHTML = '';
-  selRow = null; selNode = selPlace = null; clearDetail(); // drop lingering selection from the last file
+  clearRow(); selNode = selPlace = null; clearDetail(); // drop lingering selection from the last file
   clearScene();
   const fail = (why) => {
     tree.innerHTML = `<pre class="err">${esc(why)}</pre>`;
@@ -3194,7 +3243,6 @@ function show(out, geom, up) {
   const wire = new Set((out.nodes || [])
     .filter((n) => n && (n.kind === 'Curve' || n.kind === 'Point')).map((n) => n.id));
   modelBox = shownBox = buildObjects(geom, wire, paint(out.nodes || [], out.groups || []));
-  faceCount = out.faces || faceCount;
   showFaces();
   document.getElementById('cut').hidden = !out.short;
   setUp(up);

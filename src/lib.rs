@@ -1258,10 +1258,12 @@ impl<'a> Builder<'a> {
                 });
                 self.draw(fid, FACE, vertices, m.tri.iter().flatten().copied());
             }
-            Err(why) => {
+            // The page lists these in the report, by reason.
+            Err(Refusal { why, gap }) => {
                 // Between two copies of one line nothing is missing.
                 self.faces[1] += u64::from(why == tess::Unfilled::Empty.reason());
                 fmeta.push(kv("filled", &format!("no ({why})")));
+                fmeta.extend(gap.map(|g| kv("gap", &g)));
             }
         }
         // A model too large to show ends with the room, not with the faces.
@@ -1591,6 +1593,23 @@ const LOOP_GAP: f64 = 1e-2;
 /// The most offsets that may lie one over the other.
 const LAYERS: u32 = 16;
 
+/// step-io gives none for either.
+const NO_SURFACE: &str = "surface type not supported, or its numbers do not agree";
+
+/// Why a face is left unfilled.
+#[derive(Debug, PartialEq)]
+struct Refusal {
+    why: &'static str,
+    /// How wide the widest gap in its boundary is, beside what is allowed.
+    gap: Option<String>,
+}
+
+impl From<&'static str> for Refusal {
+    fn from(why: &'static str) -> Self {
+        Refusal { why, gap: None }
+    }
+}
+
 /// Reads faces out of the model for `tess`.
 struct FaceReader<'a> {
     model: &'a model::StepModel,
@@ -1610,23 +1629,22 @@ impl<'a> FaceReader<'a> {
     }
 
     /// The face's triangles, or why there are none.
-    fn fill(&self, face: &Face<'_>, lines: &EdgeLines) -> Result<FaceMesh, &'static str> {
+    fn fill(&self, face: &Face<'_>, lines: &EdgeLines) -> Result<FaceMesh, Refusal> {
         let surface = face.surface();
-        let mut carrier = self.carrier(&surface, LAYERS)?;
+        let carrier = self.carrier(&surface, LAYERS)?;
         let loops = face_loops(face, lines, carrier.as_ref())?;
-        if carrier.is_none() {
+        let carrier = if let Some(carrier) = carrier {
+            carrier
+        } else {
             let (basis, out) = match surface.kind() {
                 SurfaceKind::Offset(_) => self.basis(&surface, &loops, LAYERS),
                 _ => face.to_nurbs().map(|s| (s, 0.0)),
             }
-            .ok_or("surface type not supported")?;
-            carrier = Some(Carrier::Net {
-                basis: Box::new(basis),
-                out,
-            });
-        }
-        let carrier = carrier.ok_or("surface type not supported")?;
-        fill(&carrier, &loops, self.sag).map_err(tess::Unfilled::reason)
+            .ok_or(NO_SURFACE)?;
+            let basis = Box::new(basis);
+            Carrier::Net { basis, out }
+        };
+        fill(&carrier, &loops, self.sag).map_err(|e| e.reason().into())
     }
 
     /// The surface by its frame, if it has one. Under more than `layers` offsets there
@@ -1827,7 +1845,7 @@ fn face_loops(
     face: &Face<'_>,
     lines: &EdgeLines,
     carrier: Option<&Carrier>,
-) -> Result<Vec<Vec<P3>>, &'static str> {
+) -> Result<Vec<Vec<P3>>, Refusal> {
     let round = matches!(carrier, None | Some(Carrier::Round { .. }));
     let mut out = Vec::new();
     let mut many = 0;
@@ -1848,7 +1866,7 @@ fn face_loops(
             // An edge listed over and over.
             many += line.len();
             if many > tess::MOST {
-                return Err(tess::Unfilled::Vast.reason());
+                return Err(tess::Unfilled::Vast.reason().into());
             }
             let mut line = line.clone();
             if edges.len() > 1 {
@@ -1871,13 +1889,18 @@ fn face_loops(
             }
         }
         let (Some(&first), Some(&last)) = (lp.first(), lp.last()) else {
-            return Err("empty boundary");
+            return Err("empty boundary".into());
         };
         gaps.push((dist3(first, last), [first, last]));
         let size = lp.iter().map(|p| dist3(*p, first)).fold(0.0, f64::max);
         let most = |at: &[P3]| tess::slack(carrier, at, size, LOOP_GAP * size);
-        if gaps.iter().any(|(gap, at)| *gap > most(at)) {
-            return Err("gap in the boundary");
+        let gaps = gaps.iter().map(|(gap, at)| (*gap, most(at)));
+        let wide = gaps.filter(|(gap, most)| gap > most);
+        if let Some((gap, most)) = wide.max_by(|a, b| a.0.total_cmp(&b.0)) {
+            return Err(Refusal {
+                why: "gap in the boundary",
+                gap: Some(parts(gap, most, size)),
+            });
         }
         if lp.len() > 1 && first == last {
             lp.pop();
@@ -1888,9 +1911,26 @@ fn face_loops(
         out.push(lp);
     }
     if out.is_empty() && !round {
-        return Err("no boundary");
+        return Err("no boundary".into());
     }
     Ok(out)
+}
+
+/// A gap beside what is allowed, as parts of the boundary's size: to three digits, or as
+/// many as tell the two apart.
+fn parts(gap: f64, most: f64, size: f64) -> String {
+    // A vertex may be anywhere, and edges may all come down to one point.
+    if gap >= 10.0 * size {
+        return "over 1000% of the boundary's size".into();
+    }
+    let round = |part: f64, digits: usize| {
+        let text = format!("{:.digits$e}", 100.0 * part / size);
+        text.parse().unwrap_or(f64::NAN)
+    };
+    let apart = |digits: &usize| round(gap, *digits) != round(most, *digits);
+    let digits = (2..16).find(apart).unwrap_or(16);
+    let [gap, most] = [gap, most].map(|part| round(part, digits));
+    format!("{gap}% of the boundary's size, {most}% allowed")
 }
 
 /// Where an edge that ends where it starts does so. Its curve starts at its own
@@ -2204,6 +2244,11 @@ mod tests {
 
     /// Every face of the model: its surface's name and its triangles.
     fn faces(model: &model::StepModel) -> Vec<(String, Result<FaceMesh, &'static str>)> {
+        let why = |(kind, mesh): (_, Result<_, Refusal>)| (kind, mesh.map_err(|r| r.why));
+        read_faces(model).into_iter().map(why).collect()
+    }
+
+    fn read_faces(model: &model::StepModel) -> Vec<(String, Result<FaceMesh, Refusal>)> {
         let scene = model.scene();
         let mut room = ROOM;
         let (curves, size) = edge_curves(&scene, &mut room, || ());
@@ -2461,17 +2506,11 @@ END-ISO-10303-21;
                 "#25=OFFSET_SURFACE('',#40,0.5,.F.);\n\
                  #40=SURFACE_OF_LINEAR_EXTRUSION('',#41,#42);\n{curve}"
             );
-            assert_eq!(
-                face_on(&surface, &lp).err(),
-                Some("surface type not supported")
-            );
+            assert_eq!(face_on(&surface, &lp).err(), Some(NO_SURFACE));
         }
         // An offset of itself.
         let surface = "#25=OFFSET_SURFACE('',#40,0.5,.F.);\n#40=OFFSET_SURFACE('',#25,0.5,.F.);\n";
-        assert_eq!(
-            face_on(surface, &lp).err(),
-            Some("surface type not supported")
-        );
+        assert_eq!(face_on(surface, &lp).err(), Some(NO_SURFACE));
     }
 
     /// A loop may list one edge any number of times: a few bytes for all its points.
@@ -2488,7 +2527,7 @@ END-ISO-10303-21;
         };
         assert_eq!(
             mesh.as_ref().err(),
-            Some(&"surface far larger than the model")
+            Some(&"limit of this viewer: too large or too complex to fill")
         );
     }
 
@@ -2637,6 +2676,13 @@ END-ISO-10303-21;
         let faces = faces(&model);
         assert_eq!(faces.len(), 1);
         assert_eq!(faces[0].1.as_ref().err(), Some(&"gap in the boundary"));
+        let text = assembly().replace(at, "#9=CARTESIAN_POINT('',(0.,1.2,0.3464101615137755));");
+        build(&text, ROOM, DRAWN, |_, b| {
+            let tree = std::str::from_utf8(&b.json.buf).expect("text");
+            let gap = "11.5% of the boundary's size, 5% allowed";
+            let says = format!(r#"["filled","no (gap in the boundary)"],["gap","{gap}"]"#);
+            assert!(tree.contains(&says), "{tree}");
+        });
     }
 
     /// `CONE` with one plane face in its place: a loop of straight edges through the
@@ -2692,6 +2738,46 @@ END-ISO-10303-21;
         let mut faces = faces(&model);
         assert_eq!(faces.len(), 1);
         faces.remove(0).1
+    }
+
+    /// The widest gap counts, wherever in the boundary it is.
+    #[test]
+    fn measured_gaps() {
+        let points = [[0., 0., 0.], [3., 0., 0.], [3., 4., 0.], [0., 4., 0.]];
+        let told = |text: &str| {
+            let (model, _) = step_io::read(text.as_bytes()).expect("it reads");
+            let refusal = read_faces(&model).remove(0).1.expect_err("a gap");
+            refusal.gap.expect("measured")
+        };
+        // It is 5 across.
+        for (by, wide) in [
+            ([0.5, 0.], "10"),
+            ([0.5, 0.75], "15"),
+            ([0.4321, 0.3], "8.64"),
+            ([0.2502, 0.], "5.004"),
+        ] {
+            let short = [[0., 0., 0.], [3. - by[0], 0., 0.]];
+            let late = [[3., 4., 0.], [by[1], 4., 0.]];
+            let edges = [(0, 1, &short[..]), (1, 2, &[]), (2, 3, &late), (3, 0, &[])];
+            let want = format!("{wide}% of the boundary's size, 5% allowed");
+            assert_eq!(told(&plate(&points, &edges)), want);
+        }
+
+        // On a rod the radius of 1 counts, not the 10.1 across.
+        let points = [[1., 0., 0.], [0., 1., 0.], [0., 1., 10.], [1., 0., 10.]];
+        let short = [points[0], [0.3, 1., 0.]];
+        let edges = [(0, 1, &short[..]), (1, 2, &[]), (2, 3, &[]), (3, 0, &[])];
+        let rod = plate(&points, &edges).replace("PLANE('',#5)", "CYLINDRICAL_SURFACE('',#5,1.)");
+        assert_eq!(told(&rod), "2.97% of the boundary's size, 1.98% allowed");
+
+        // Edges that come down to one point, and a gap wider than any number.
+        let out = [[0., 0., 0.], [1., 0., 0.]];
+        let point = plate(&out[..1], &[(0, 0, &out), (0, 0, &out)]);
+        let far = [[0., 0., 0.], [1e154, 0., 0.], [-1e154, 0., 0.]];
+        let far = plate(&far, &[(0, 1, &[]), (2, 0, &[])]).replace("1e154", "1.E154");
+        for text in [point, far] {
+            assert_eq!(told(&text), "over 1000% of the boundary's size");
+        }
     }
 
     /// The curves' ends miss their vertices, by a part of the loop's size.

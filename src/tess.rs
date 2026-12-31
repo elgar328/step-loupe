@@ -93,7 +93,7 @@ pub enum Unfilled {
     /// The seam lies on the far side of the boundary. `fill` then turns the loops
     /// round, which settles it.
     Side,
-    /// The face would take far more triangles than any real one.
+    /// The face would take far more triangles, or steps, than any real one.
     Vast,
     /// Nothing is left between the boundaries.
     Empty,
@@ -109,7 +109,7 @@ impl Unfilled {
             Unfilled::Crossing => "boundary crosses itself",
             Unfilled::Parity => "boundary does not close",
             Unfilled::Side => "boundary's direction contradicts its seam",
-            Unfilled::Vast => "surface far larger than the model",
+            Unfilled::Vast => "limit of this viewer: too large or too complex to fill",
             Unfilled::Empty => "no area",
         }
     }

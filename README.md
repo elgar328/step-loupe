@@ -10,7 +10,7 @@ your device.
 
 step-loupe shows the geometry, the assembly tree, PMI (dimensions, tolerances,
 datums) and product data, plus a report of what reading the file kept,
-repaired or dropped.
+repaired or dropped, and of the faces that could not be filled.
 
 Built on [step-io](https://github.com/elgar328/step-io).
 
@@ -37,7 +37,8 @@ Try it on a sample file (NIST CTC 05, public domain):
   how transparent the faces are, from solid to lines alone, or fits the model back
   into the view. Solid faces take the colours the file gives them; see-through
   ones are grey. A face shows its edges only where its boundary or surface is faulty or
-  far too large, or its surface is an offset of a rare kind.
+  far too large, or its surface is an offset of a rare kind; the report lists
+  these with the reason, and a click there selects one.
 
 ## Build
 
