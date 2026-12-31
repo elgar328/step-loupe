@@ -71,7 +71,12 @@
     flex: 1; position: relative; overflow: hidden;
     background: radial-gradient(ellipse at 50% 38%, #2b313c 0%, #191c22 55%, #121419 100%);
   }
-  #view canvas { display: block; width: 100% !important; height: 100% !important; }
+  #view canvas {
+    display: block; width: 100% !important; height: 100% !important;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* A held finger opens the menu; without this, iOS Safari selects as in text as well. */
+  #view, #row-menu { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   pre { white-space: pre-wrap; word-break: break-all; margin: 4px 0; font-size: 11px; color: var(--muted); }
   pre.err { color: var(--error); }
   .drop-hi { outline: 2px dashed var(--accent); outline-offset: -8px; }
