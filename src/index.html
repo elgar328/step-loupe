@@ -548,56 +548,108 @@ self.onmessage = (e) => {
       text(bytes) { text.push(decoder.decode(bytes)); },
       geometry(rows, d, tri) { geom.push([rows.slice(), d.slice(), tri.slice()]); },
       progress,
+      // To the helper, if there is one. A port delivers while the reader is at work, which
+      // a Worker started from here would not.
+      faces(batch) { batch = batch.slice(); port.postMessage({ batch }, [batch.buffer]); },
+      placed(places, room, drawn) { helped = true; port.postMessage({ places: places.slice(), room, drawn }); },
     };
-    wasm_bindgen.load_step(source, sink);
-    self.postMessage({ json: text.join(''), geom }, geom.flat().map((a) => a.buffer));
+    const port = e.data.port;
+    let helped = false; // whether the helper has yet to answer
+    wasm_bindgen.load_step(source, sink, !!port);
+    self.postMessage({ json: text.join(''), geom, helped }, geom.flat().map((a) => a.buffer));
   } catch (err) {
     self.postMessage({ error: String(err) });
   }
 };`], { type: 'text/javascript' }));
 
+// The helper fills faces the reader sends it (helper.rs), in a Worker of its own, ended
+// like the reader's. It answers { geom, refused }: its geometry runs and the faces it could
+// not fill, or null for those when the model is too much for the two.
+const helperUrl = URL.createObjectURL(new Blob([glueSrc, `
+self.onmessage = (e) => {
+  wasm_bindgen.initSync({ module: e.data.module });
+  const helper = new wasm_bindgen.Helper(), geom = [];
+  let refused = null;
+  const sink = {
+    text(bytes) { refused = JSON.parse(new TextDecoder().decode(bytes)); },
+    geometry(rows, d, tri) { geom.push([rows.slice(), d.slice(), tri.slice()]); },
+  };
+  e.data.port.onmessage = ({ data: { batch, places, room, drawn } }) => {
+    if (batch) return helper.fill(batch, sink);
+    helper.finish(places, room, drawn, sink);
+    self.postMessage({ geom, refused }, geom.flat().map((a) => a.buffer));
+  };
+};`], { type: 'text/javascript' }));
+// A helper takes a quarter off the time of a large file and next to nothing off a small
+// one's. One is the most that leaves the memory of opening a file about where it was, as
+// Workers that have ended give theirs back late. None on phones and tablets, which have
+// little of it.
+const HELP_FROM = 4 << 20; // bytes of a file
+const helps = (file) => file.size >= HELP_FROM && navigator.hardwareConcurrency >= 4 && !matchMedia('(pointer: coarse)').matches;
+
 // What readStep resolves to when a newer read took its place.
 const CANCELLED = Symbol('cancelled');
-let reading = null; // the running read: { worker, resolve }
+let reading = null; // the running read: { stop, resolve }
 
-// Read a STEP file (a Blob) into what the viewer shows: { json, geom }, the JSON
-// bundle as text and the geometry runs. Starting a read cancels the one still
-// running. The Worker gets the Blob itself, not a copy of its bytes, except
-// from file://, where it gets the bytes the page read. `progress(step, percent)` is
-// told how the reading goes.
-function readStep(file, progress) {
+// Read a STEP file (a Blob) into what the viewer shows: { json, geom, more }, the JSON
+// bundle as text, the geometry runs and what the helper answered, if it did. Starting a
+// read cancels the one still running. The Worker gets the Blob itself, not a copy of its
+// bytes, except from file://, where it gets the bytes the page read. `progress(step,
+// percent)` is told how the reading goes. When anything goes wrong with a helper at work,
+// or the two make too much, the file is read again without.
+function readStep(file, progress, helped = helps(file)) {
   if (reading) {
-    reading.worker.terminate();
+    reading.stop();
     reading.resolve(CANCELLED);
   }
   return new Promise((resolve, reject) => {
-    const worker = new Worker(readerUrl);
-    const me = { worker, resolve };
+    const worker = new Worker(readerUrl), helper = helped ? new Worker(helperUrl) : null;
+    const me = { stop() { worker.terminate(); helper?.terminate(); }, resolve };
     reading = me;
     const settle = (fn) => {
       if (reading !== me) return; // cancelled: whatever it sends is stale
       reading = null;
-      worker.terminate();
+      me.stop();
       fn();
     };
+    const fail = (why) => settle(() => helper ? resolve(readStep(file, progress, false)) : reject(new Error(why)));
+    let read = null, more = null;
+    const finish = () => { if (read && (more || !read.helped)) settle(() => resolve({ ...read, more })); };
     worker.onmessage = (e) => {
       if (e.data.step !== undefined) {
         if (reading === me) progress(e.data.step, e.data.percent);
         return;
       }
-      settle(() => e.data.error ? reject(new Error(e.data.error)) : resolve(e.data));
+      if (e.data.error) return fail(e.data.error);
+      read = e.data;
+      worker.terminate();
+      finish();
     };
-    worker.onerror = (e) => { e.preventDefault(); settle(() => reject(new Error(e.message || 'the reader stopped'))); };
-    worker.onmessageerror = () => settle(() => reject(new Error('the read result could not be received')));
+    worker.onerror = (e) => { e.preventDefault(); fail(e.message || 'the reader stopped'); };
+    worker.onmessageerror = () => fail('the read result could not be received');
+    let port;
+    if (helper) {
+      const channel = new MessageChannel();
+      port = channel.port1;
+      helper.onmessage = (e) => {
+        if (!e.data.refused) return fail();
+        more = e.data;
+        finish();
+      };
+      helper.onerror = (e) => { e.preventDefault(); fail(); };
+      helper.onmessageerror = () => fail();
+      helper.postMessage({ module: wasmModule, port: channel.port2 }, [channel.port2]);
+    }
+    const send = (what, moved = []) => worker.postMessage({ module: wasmModule, port, ...what }, port ? [port, ...moved] : moved);
     if (location.protocol !== 'file:') {
-      worker.postMessage({ module: wasmModule, file });
+      send({ file });
       return;
     }
     // Safari will not let a Worker read a picked file when the page is opened
     // from file://.
     file.arrayBuffer().then(
       (buf) => {
-        if (reading === me) worker.postMessage({ module: wasmModule, bytes: new Uint8Array(buf) }, [buf]);
+        if (reading === me) send({ bytes: new Uint8Array(buf) }, [buf]);
       },
       (err) => settle(() =>
         resolve({ json: JSON.stringify({ ok: false, error: `could not read the file: ${err}` }), geom: [] })),
@@ -1162,23 +1214,41 @@ function drawShade() {
 
 // Kinds of geometry the reader sends; a fallback is a straight segment
 // standing in for an edge whose curve could not be sampled.
-const KIND = { line: 0, fallback: 1, point: 2, mesh: 3, face: 4, body: 5, place: 6 };
+const KIND = { line: 0, fallback: 1, point: 2, mesh: 3, face: 4, body: 5, place: 6, away: 7 };
 
 // The reader's geometry comes in runs of [rows, d, tri], in the order it was made:
 // each item is four numbers in `rows` (node id, kind, its floats in `d`, its indices
 // in `tri`). Calls fn(id, kind, d, tri, body) for each item, with views of its values
-// and the number of the repeated part it belongs to, or 0.
-function eachGeom(geom, fn) {
+// and the number of the repeated part it belongs to, or 0. The helper's runs, `more`, have
+// a face for each item that says it is away, or say so themselves where there is none.
+function eachGeom({ geom, more }, fn) {
   let body = 0;
+  const away = more && nextItem(more.geom);
   for (const [rows, d, tri] of geom) {
     let at = 0, ti = 0;
     for (let r = 0; r < rows.length; r += 4) {
       const nd = rows[r + 2], nt = rows[r + 3];
       if (rows[r + 1] === KIND.body) body = rows[r];
-      else fn(rows[r], rows[r + 1], d.subarray(at, at + nd), tri.subarray(ti, ti + nt), body);
+      else if (rows[r + 1] === KIND.away) {
+        const [id, kind, d, tri] = away();
+        if (id !== rows[r]) throw new Error('the faces are out of order');
+        if (kind !== KIND.away) fn(id, kind, d, tri, body);
+      } else fn(rows[r], rows[r + 1], d.subarray(at, at + nd), tri.subarray(ti, ti + nt), body);
       at += nd; ti += nt;
     }
   }
+}
+
+function nextItem(geom) {
+  let run = 0, r = 0, at = 0, ti = 0;
+  return () => {
+    if (r === geom[run]?.[0].length) { run++; r = at = ti = 0; }
+    if (run === geom.length) throw new Error('a face is missing');
+    const [rows, d, tri] = geom[run];
+    const item = [rows[r], rows[r + 1], d.subarray(at, at += rows[r + 2]), tri.subarray(ti, ti += rows[r + 3])];
+    r += 4;
+    return item;
+  };
 }
 
 // Give each face of the file the tint of its colour, its own or that of the solid or
@@ -1456,12 +1526,12 @@ function dispose(o) {
 // `wire` holds the render ids of wireframe curves and points (geometric sets:
 // PMI lettering, sketches), drawn apart from the b-rep edges, and `tints` those of faces
 // and edges.
-function buildObjects(geom, wire, tints) {
+function buildObjects(read, wire, tints) {
   const segCount = d => Math.max(0, d.length / 3 - 1);
   const counts = [];
   const countOf = (b) => counts[b] ||= { seg: 0, wire: 0, fall: 0, pt: 0, vert: 0, tri: 0, place: 0 };
   countOf(0);
-  eachGeom(geom, (id, kind, d, tri, b) => {
+  eachGeom(read, (id, kind, d, tri, b) => {
     const n = countOf(b);
     if (kind === KIND.line) {
       n.seg += segCount(d);
@@ -1487,7 +1557,7 @@ function buildObjects(geom, wire, tints) {
     // Its faces and edges and what is lit of them, as they are and in the coarse form.
     whole: new THREE.Group(), rough: new THREE.Group(),
   }));
-  eachGeom(geom, (id, kind, d, tri, k) => {
+  eachGeom(read, (id, kind, d, tri, k) => {
     const b = bodies[k];
     if (kind === KIND.line) {
       const n = segCount(d), w = b.wide, next = wire.has(id) ? 'w' : 's', start = b[next];
@@ -3092,12 +3162,12 @@ function subSection(title, items, depth, render, count = items.length) {
 
 // The faces without an inside, by why, the most first and this viewer's own limits last.
 // One between two copies of a line has nothing to fill.
-const LIMIT = 'limit of this viewer';
+const LIMIT = 'limit of this viewer', NO_AREA = 'no area';
 function unfilledFaces(nodes) {
   const by = new Map();
   for (const node of nodes) {
     const why = node?.kind === 'Face' && node.meta.find(([k]) => k === 'filled')?.[1].slice('no ('.length, -1);
-    if (!why || why === 'no area') continue;
+    if (!why || why === NO_AREA) continue;
     if (!by.has(why)) by.set(why, []);
     by.get(why).push(node);
   }
@@ -3220,16 +3290,16 @@ async function loadBlob(blob, up = 'y', fetched = false) {
   // The last file stays on screen while this one is read.
   document.getElementById('steps').firstChild.hidden = !fetched;
   showStep(READING, 0);
-  let out, geom = [];
+  let out, read;
   try {
-    const read = await readStep(blob, showStep);
+    read = await readStep(blob, showStep);
     if (read === CANCELLED) return; // a newer file took over
     // From here the page itself is busy.
     showStep(PREPARING);
     await painted();
     if (me !== opening) return;
     out = JSON.parse(read.json);
-    geom = read.geom;
+    if (read.more) tellRefused(out, read.more.refused);
   } catch (e) {
     out = { ok: false, error: `read failed: ${e.message}` };
   }
@@ -3247,19 +3317,27 @@ async function loadBlob(blob, up = 'y', fetched = false) {
   };
   if (!out.ok) return fail(out.error || 'read failed');
   try {
-    show(out, geom, up);
+    show(out, read, up);
   } catch (e) { // too little memory, say
     clearScene();
     fail(`could not show the model: ${e.message}`);
   }
 }
 
+// Tell of the faces the helper could not fill as the reader does of its own. They come as
+// [node, why, how many places it has].
+function tellRefused(out, refused) {
+  const why = new Map(refused);
+  if (why.size) for (const n of out.nodes) if (why.has(n.id)) n.meta.push(['filled', `no (${why.get(n.id)})`]);
+  for (const [, why, places] of refused) if (why !== NO_AREA) out.faces[1] -= places;
+}
+
 // Put what was read on screen, and its tree beside it.
-function show(out, geom, up) {
+function show(out, read, up) {
   HLMAP = out.hl || {};
   const wire = new Set((out.nodes || [])
     .filter((n) => n && (n.kind === 'Curve' || n.kind === 'Point')).map((n) => n.id));
-  modelBox = shownBox = buildObjects(geom, wire, paint(out.nodes || [], out.groups || []));
+  modelBox = shownBox = buildObjects(read, wire, paint(out.nodes || [], out.groups || []));
   showFaces();
   document.getElementById('cut').hidden = !out.short;
   setUp(up);

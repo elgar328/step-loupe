@@ -16,8 +16,10 @@ use step_io::scene::{
 use step_io::{EntityKey, Orientation};
 use wasm_bindgen::prelude::*;
 
+mod helper;
 mod tess;
 
+use helper::{Job, Share};
 use tess::{add, dot, fill, mul, norm, sub, Carrier, FaceMesh, P3};
 
 // ---------- 4x4 transforms (row-major, p' = M·p, column vectors) ----------
@@ -124,6 +126,13 @@ extern "C" {
     fn geometry(this: &Sink, rows: &[u32], d: &[f32], tri: &[u32]);
     #[wasm_bindgen(method)]
     fn progress(this: &Sink, step: u32, percent: u32);
+    /// The next faces for the helper to fill, see `helper`.
+    #[wasm_bindgen(method)]
+    fn faces(this: &Sink, batch: &[f64]);
+    /// The helper has all its faces. For `Helper::finish`: how often each repeated part
+    /// is placed, and the bytes and triangles left.
+    #[wasm_bindgen(method)]
+    fn placed(this: &Sink, places: &[u32], room: u32, drawn: u32);
 }
 
 /// Sampling the edges' curves.
@@ -223,6 +232,8 @@ const BODY: u32 = 5;
 /// The node, a component, holds the part whose number is in `tri`, at the place whose
 /// matrix's upper three rows are in `d`.
 const PLACE: u32 = 6;
+/// A face the helper has: its next row goes here. From the helper, one it could not fill.
+const AWAY: u32 = 7;
 
 /// The most a model may take in the page, in bytes of geometry and tree, a repeated part
 /// counted once. The largest of over a thousand real files takes a little over half. A
@@ -312,8 +323,10 @@ impl std::io::Read for SourceReader<'_> {
     }
 }
 
+/// Read the file from `source` into `sink`. When `helped`, some of its faces go to a
+/// helper, and `placed` says when it has them all, unless the file cannot be read.
 #[wasm_bindgen]
-pub fn load_step(source: &Source, sink: &Sink) {
+pub fn load_step(source: &Source, sink: &Sink, helped: bool) {
     let (model, rep) = match step_io::read(SourceReader(source)) {
         Ok(v) => v,
         Err(e) => {
@@ -373,6 +386,7 @@ pub fn load_step(source: &Source, sink: &Sink) {
         room,
         building,
     );
+    b.share = helped.then(Share::default);
     b.json.raw(r#"{"ok":true,"header":"#);
     b.json.value(&header);
     b.json.raw(r#","report":"#);
@@ -423,6 +437,10 @@ pub fn load_step(source: &Source, sink: &Sink) {
         }
     }
     roots.push(b.group("Unplaced geometry", orphans));
+    // Every face is through: the helper need not wait for the rest.
+    if let Some(share) = &mut b.share {
+        share.flush(sink);
+    }
 
     // Node id -> rendered geometry ids to highlight (features/PMI only), in id
     // order so the bundle is the same from run to run.
@@ -578,6 +596,11 @@ pub fn load_step(source: &Source, sink: &Sink) {
     roots.push(b.group("Meshes", meshes));
 
     b.geom.flush();
+    if b.share.is_some() {
+        // Cut short, the file is read again alone.
+        let room = if b.short { 0 } else { b.room };
+        sink.placed(&b.places, room as u32, b.drawn as u32);
+    }
     let json = &mut b.json;
     json.raw(r#"],"tree":"#);
     json.value(&roots);
@@ -664,6 +687,12 @@ struct Builder<'a> {
     bodies: HashMap<EntityKey, Rc<Body>>,
     /// How many of those hold anything: they are numbered from 1.
     numbered: u32,
+    /// The one being sent, or 0.
+    body: u32,
+    /// How often each stands somewhere, by number; what is in none, once.
+    places: Vec<u32>,
+    /// What goes to the helper, if there is one.
+    share: Option<Share>,
     /// Faces placed, and how many of them are filled or have nothing to fill.
     faces: [u64; 2],
     /// Bytes that may still go to the page, or be kept for it.
@@ -699,6 +728,9 @@ impl<'a> Builder<'a> {
             repeated,
             bodies: HashMap::new(),
             numbered: 0,
+            body: 0,
+            places: vec![1],
+            share: None,
             faces: [0; 2],
             room,
             drawn: DRAWN,
@@ -952,10 +984,13 @@ impl<'a> Builder<'a> {
             let (faces, drawn) = (self.faces, self.drawn);
             let number = self.numbered + 1;
             self.geom.push(number, BODY, [], []);
+            self.body = number;
             let nodes = self.own_nodes(def, &IDENTITY, emitted);
+            self.body = 0;
             self.geom.push(0, BODY, [], []);
             if !nodes.is_empty() {
                 self.numbered += 1;
+                self.places.push(0);
                 self.drawn = self.drawn.saturating_sub(PLACING);
             }
             let body = Rc::new(Body {
@@ -970,6 +1005,7 @@ impl<'a> Builder<'a> {
         if !body.nodes.is_empty() {
             let rows = world[..3].iter().flatten().map(|&x| x as f32);
             self.draw(id, PLACE, rows, [body.number]);
+            self.places[body.number as usize] += 1;
         }
         self.spend(body.nodes.len(), 8);
         body.nodes.clone()
@@ -1247,16 +1283,14 @@ impl<'a> Builder<'a> {
             )));
         }
         self.faces[0] += 1;
-        let mesh = self.reader.fill(face, &self.lines);
+        let mesh = self.fill(face, fid, world);
         self.progress.one();
         match mesh {
-            Ok(m) => {
+            Ok(None) => self.faces[1] += 1,
+            Ok(Some(m)) => {
                 self.faces[1] += 1;
-                let vertices = m.pos.iter().zip(&m.nor).flat_map(|(p, n)| {
-                    let (p, n) = (apply(world, *p), apply_dir(world, *n));
-                    [p[0], p[1], p[2], n[0], n[1], n[2]].map(|c| c as f32)
-                });
-                self.draw(fid, FACE, vertices, m.tri.iter().flatten().copied());
+                let tri = m.tri.iter().flatten().copied();
+                self.draw(fid, FACE, helper::vertices(&m, world), tri);
             }
             // The page lists these in the report, by reason.
             Err(Refusal { why, gap }) => {
@@ -1272,6 +1306,29 @@ impl<'a> Builder<'a> {
         self.light(face.key(), &drawn);
         let node = self.put(fid, "Face", format!("Face ({sk})"), fmeta, bounds);
         (node, drawn)
+    }
+
+    /// The triangles of the face `id`, or why there are none. `None` when the helper has
+    /// it; the page tells of it if that cannot fill it.
+    fn fill(&mut self, face: &Face<'_>, id: u32, world: &Mat) -> Result<Option<FaceMesh>, Refusal> {
+        let (carrier, loops) = self.reader.outline(face, &self.lines)?;
+        let sag = self.reader.sag;
+        if let Some(share) = &mut self.share {
+            if share.takes(&loops) {
+                let job = Job {
+                    id,
+                    body: self.body,
+                    world,
+                    sag,
+                    carrier: &carrier,
+                    loops: &loops,
+                };
+                share.send(self.geom.sink, &job);
+                self.geom.push(id, AWAY, [], []);
+                return Ok(None);
+            }
+        }
+        Ok(Some(fill(&carrier, &loops, sag).map_err(|e| e.reason())?))
     }
 
     fn edge_node(
@@ -1628,8 +1685,12 @@ impl<'a> FaceReader<'a> {
         }
     }
 
-    /// The face's triangles, or why there are none.
-    fn fill(&self, face: &Face<'_>, lines: &EdgeLines) -> Result<FaceMesh, Refusal> {
+    /// The face's surface and boundary, or why it cannot be filled.
+    fn outline(
+        &self,
+        face: &Face<'_>,
+        lines: &EdgeLines,
+    ) -> Result<(Carrier, Vec<Vec<P3>>), Refusal> {
         let surface = face.surface();
         let carrier = self.carrier(&surface, LAYERS)?;
         let loops = face_loops(face, lines, carrier.as_ref())?;
@@ -1644,7 +1705,7 @@ impl<'a> FaceReader<'a> {
             let basis = Box::new(basis);
             Carrier::Net { basis, out }
         };
-        fill(&carrier, &loops, self.sag).map_err(|e| e.reason().into())
+        Ok((carrier, loops))
     }
 
     /// The surface by its frame, if it has one. Under more than `layers` offsets there
@@ -2257,7 +2318,10 @@ mod tests {
         let reader = FaceReader::new(&scene, sag);
         let one = |f: Face<'_>| {
             let kind = kind_name(&format!("{:?}", f.surface().kind()));
-            (kind, reader.fill(&f, &lines))
+            let mesh = reader.outline(&f, &lines).and_then(|(carrier, loops)| {
+                fill(&carrier, &loops, sag).map_err(|e| e.reason().into())
+            });
+            (kind, mesh)
         };
         scene.all_faces().map(one).collect()
     }
@@ -3046,6 +3110,17 @@ END-ISO-10303-21;
         drawn: usize,
         look: impl FnOnce(&Scene<'_>, &mut Builder<'_>) -> T,
     ) -> T {
+        build_shared(text, room, drawn, None, look)
+    }
+
+    /// The same with a helper.
+    fn build_shared<T>(
+        text: &str,
+        room: usize,
+        drawn: usize,
+        share: Option<Share>,
+        look: impl FnOnce(&Scene<'_>, &mut Builder<'_>) -> T,
+    ) -> T {
         let (model, _) = step_io::read(text.as_bytes()).expect("it reads");
         let scene = model.scene();
         let (curves, size) = edge_curves(&scene, &mut ROOM.clone(), || ());
@@ -3060,6 +3135,7 @@ END-ISO-10303-21;
         let progress = Progress::new(scene.all_faces().count(), |_| ());
         let mut b = Builder::new(&sink, sag, lines, reader, repeated, room, progress);
         b.drawn = drawn;
+        b.share = share;
         let (visited, emitted) = (&mut Vec::new(), &mut HashSet::new());
         b.emit_def(&roots[0], &IDENTITY, true, None, visited, emitted);
         look(&scene, &mut b)
@@ -3137,6 +3213,63 @@ END-ISO-10303-21;
                 assert_eq!(faces.iter().map(|r| lit(&r)).sum::<usize>(), 1);
             }
         });
+    }
+
+    /// With a helper the model comes out the same, once its rows stand where the reader
+    /// left room for them, and what both spend is what the reader spends alone.
+    #[test]
+    fn helped() {
+        type Kept = (u32, u32, Vec<f32>, Vec<u32>, u32);
+        let keep = |r: Row<'_>| -> Kept { (r.0, r.1, r.2.to_vec(), r.3.to_vec(), r.4) };
+        // Two faces of the part that stands twice, on a cone that is none: the helper gets
+        // one of them.
+        let mut faulty = assembly();
+        for id in [140, 142] {
+            let face = format!("#{id}=ADVANCED_FACE('',(#24),#25,.T.)");
+            faulty = faulty.replace(&face, &face.replace("#25", "#146"));
+        }
+        let cone = "#146=CONICAL_SURFACE('',#5,1.,120.);\n#141=CLOSED";
+        faulty = faulty.replacen("#141=CLOSED", cone, 1);
+        for (text, lose) in [(assembly(), 0), (faulty, 2)] {
+            let (alone, faces, room, drawn) = build(&text, ROOM, DRAWN, |_, b| {
+                let rows: Vec<_> = rows(b).into_iter().map(keep).collect();
+                (rows, b.faces, ROOM - b.room, DRAWN - b.drawn)
+            });
+            let share = Some(Share::default());
+            build_shared(&text, ROOM, DRAWN, share, |_, b| {
+                let own: Vec<_> = rows(b).into_iter().map(keep).collect();
+                let (mut helper, mut geom) = (helper::Helper::new(), Geometry::new(b.geom.sink));
+                let batch = std::mem::take(&mut b.share.as_mut().expect("a share").batch);
+                helper.fill_into(&batch, &mut geom);
+                b.geom = geom;
+                let mut sent = rows(b).into_iter().map(keep);
+                let mut both = Vec::new();
+                for mut row in own {
+                    if row.1 == AWAY {
+                        let body = row.4;
+                        row = sent.next().expect("a row for each face");
+                        row.4 = body;
+                    }
+                    both.extend((row.1 != AWAY).then_some(row));
+                }
+                assert_eq!((sent.next(), both), (None, alone));
+
+                let settle = |room, drawn| helper.settle(&b.places, room, drawn);
+                let refused = settle(b.room, b.drawn).expect("it fits");
+                let refused: Vec<(u32, String, u64)> =
+                    serde_json::from_str(&refused).expect("a list");
+                let lost: u64 = refused.iter().map(|r| r.2).sum();
+                assert_eq!((lost, [b.faces[0], b.faces[1] - lost]), (lose, faces));
+                if lose > 0 {
+                    return; // telling of them takes a little room too
+                }
+                // Just enough for what the helper made, and too little.
+                let [r, d] = [room - (ROOM - b.room), drawn - (DRAWN - b.drawn)];
+                assert!(r > 0 && d > 0, "{r} {d}");
+                assert!(settle(r + 1, d + 1).is_some());
+                assert!(settle(r, d + 1).is_none() && settle(r + 1, d).is_none());
+            });
+        }
     }
 
     /// A model that takes more than the room, or more drawing than the view may do, is
