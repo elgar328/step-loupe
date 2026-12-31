@@ -1727,10 +1727,10 @@ function* levels() {
     else if (type === 'face' && !body) faces.push([start, count]);
   }
   const most = Math.max(...bodies.map((b, k) => (heavy[k] ? b.n.vert : 0)));
-  const scratch = Array.from({ length: 5 }, () => new Uint32Array(most));
+  const scratch = Array.from({ length: 5 }, () => new Uint32Array(most)), lend = lender();
   for (const [k, b] of bodies.entries()) {
     if (!heavy[k]) continue;
-    const merge = merger(b, scratch), wires = b.n.seg - b.n.wire, blocks = [];
+    const merge = merger(b, scratch, lend), wires = b.n.seg - b.n.wire, blocks = [];
     // three.js sorts by its centre: with the body's own for all, see-through faces are drawn
     // in the same order as in the whole form, and blend the same.
     const ball = new THREE.Sphere();
@@ -1762,7 +1762,7 @@ function* levels() {
       for (let n = FINEST; n >= COARSEST && diagonal > 0; n /= 2) {
         const cell = diagonal / n;
         tri = merge(tri, lo, cell);
-        line = mergeLines(line, lo, cell);
+        line = mergeLines(line, lo, cell, lend);
         const segs = line.ends.length / 8 + wire, now = cost(tri.length / 3, segs);
         if (now > last * WORTH) continue;
         last = now;
@@ -1781,7 +1781,7 @@ function* levels() {
     };
     const none = { ends: new Float32Array(0), runs: [] };
     if (k) {
-      block(null, b.corners, b.tri, edgesOf(b, edges[k]), b.n.wire, (at) => [b.mesh && facesOf(b, [0, b.n.tri], M.face, at),
+      block(null, b.corners, b.tri, edgesOf(b, edges[k], lend), b.n.wire, (at) => [b.mesh && facesOf(b, [0, b.n.tri], M.face, at),
         b.lines && linesFrom(b.lines.userData.texture, 0, b.n.seg, M.edges, at)]);
       b.blocks = blocks;
       yield;
@@ -1792,7 +1792,7 @@ function* levels() {
       yield;
     }
     for (const { runs, start, count, box } of blocksOf(edges[0], 2, (i, c, e) => b.segs[i * 6 + e * 3 + c], 2)) {
-      block(['segs', start, count], box, new Uint32Array(0), edgesOf(b, runs), 0, () => [linesOf(b.lines, start, count, M.edges)]);
+      block(['segs', start, count], box, new Uint32Array(0), edgesOf(b, runs, lend), 0, () => [linesOf(b.lines, start, count, M.edges)]);
       yield;
     }
     if (b.n.wire) block(['segs', wires, b.n.wire], b.corners, new Uint32Array(0), none, b.n.wire, () => [linesOf(b.lines, wires, b.n.wire, M.edges)]);
@@ -1825,6 +1825,20 @@ function blocksOf(runs, each, at, ends) {
   return out;
 }
 
+// Arrays to work in, used again and again: made anew for every level they come to some 2 GB
+// on a large model, which a browser may leave lying for a while. Returns a function that
+// gives `n` numbers of the array `name`, which hold whatever was left in them; they are good
+// until that name is asked for again. A name in `turns` stands for two arrays, given in turn,
+// so that a level can be made out of the one before.
+function lender() {
+  const kept = {}, turns = { tri: 0, ends: 0 };
+  return (name, Kind, n) => {
+    const key = name in turns ? name + (turns[name] ^= 1) : name;
+    if (!(kept[key]?.length >= n)) kept[key] = new Kind(2 ** Math.ceil(Math.log2(Math.max(16, n))));
+    return kept[key].subarray(0, n);
+  };
+}
+
 // Returns a function that thins the triangles `tri` of a body to cells of size `cell` from
 // `lo` on: all corners in a cell that face about the same way, in one colour, become the
 // first of them, and a triangle with two corners in one cell goes. Cells of a level lie whole
@@ -1832,13 +1846,14 @@ function blocksOf(runs, each, at, ends) {
 // own, [pos, nor, tri]: all in one cell stand at the same point, so nothing gapes.
 // `scratch` is five arrays with a number for each corner: the first two hold vertex numbers
 // from 1 on, the next two the cell (x and y; z's 13 bits and the normal's), and the last is
-// all zeros between calls.
-function merger({ pos, nor }, [first, point, xy, zn, number]) {
+// all zeros between calls. What it returns is lent, see `lender`; the corners are not.
+function merger({ pos, nor }, [first, point, xy, zn, number], lend) {
   const n = pos.length / 3;
   const facing = (x) => (x > 42 ? 2 : x < -42 ? 0 : 1);
   const merge = (tri, lo, cell) => {
     const size = 2 ** Math.ceil(Math.log2(Math.max(16, Math.min(n, tri.length) * 1.5)));
-    const table = new Uint32Array(size), points = new Uint32Array(size), out = new Uint32Array(tri.length);
+    const table = lend('table', Uint32Array, size).fill(0), points = lend('points', Uint32Array, size).fill(0);
+    const out = lend('tri', Uint32Array, tri.length);
     let low = n, high = 0; // the corners in use: a block has few of the body's
     for (let i = 0; i < tri.length; i++) { const v = tri[i]; if (v < low) low = v; if (v > high) high = v; }
     first.fill(0, low, high + 1);
@@ -1867,10 +1882,10 @@ function merger({ pos, nor }, [first, point, xy, zn, number]) {
       if (together(a, b) || together(b, c) || together(c, a)) continue;
       out[at++] = first[a] - 1; out[at++] = first[b] - 1; out[at++] = first[c] - 1;
     }
-    return out.slice(0, at);
+    return out.subarray(0, at);
   };
   merge.corners = (tri) => {
-    const used = new Uint32Array(tri.length), out = new Uint32Array(tri.length);
+    const used = lend('used', Uint32Array, tri.length), out = new Uint32Array(tri.length);
     let many = 0;
     for (let i = 0; i < tri.length; i++) {
       const v = tri[i];
@@ -1900,11 +1915,13 @@ function copyEnds(body, start, n, out, at) {
     const o = i * wide;
     for (let c = 0; c < 3; c++) { out[at + c] = segs[o + c]; out[at + 4 + c] = segs[o + wide / 2 + c]; }
     out[at + 3] = tints ? tints[i] : segs[o + 3];
+    out[at + 7] = 0;
   }
 }
-// A body's edges: { ends, runs }, the segments of each edge in a run [start, count].
-function edgesOf(body, runs) {
-  const total = runs.reduce((sum, r) => sum + r[1], 0), ends = new Float32Array(total * 8);
+// A body's edges: { ends, runs }, the segments of each edge in a run [start, count]. The
+// ends are lent, see `lender`.
+function edgesOf(body, runs, lend) {
+  const total = runs.reduce((sum, r) => sum + r[1], 0), ends = lend('ends', Float32Array, total * 8);
   let at = 0;
   return { ends, runs: runs.map(([start, n]) => {
     copyEnds(body, start, n, ends, at * 8);
@@ -1916,9 +1933,9 @@ function edgesOf(body, runs) {
 // and of short ones from the same cell to the same cell one is left. (They are known by a
 // hash alone: now and then a wrong one goes, a pixel long.)
 const SPAN = 32; // segments, at most
-function mergeLines({ ends, runs }, lo, cell) {
-  const out = new Float32Array(ends.length), kept = [], near = (cell / 2) ** 2;
-  const size = 2 ** Math.ceil(Math.log2(Math.max(16, ends.length / 8 * 1.5))), table = new Uint32Array(size);
+function mergeLines({ ends, runs }, lo, cell, lend) {
+  const out = lend('ends', Float32Array, ends.length), kept = [], near = (cell / 2) ** 2;
+  const size = 2 ** Math.ceil(Math.log2(Math.max(16, ends.length / 8 * 1.5))), table = lend('table', Uint32Array, size).fill(0);
   const cellOf = (o) => hashOf(Math.floor((ends[o] - lo[0]) / cell) + Math.floor((ends[o + 1] - lo[1]) / cell) * 8192,
     Math.floor((ends[o + 2] - lo[2]) / cell));
   const seen = (a, b) => {
@@ -1956,7 +1973,7 @@ function mergeLines({ ends, runs }, lo, cell) {
     }
     if (at > from) kept.push([from, at - from]);
   }
-  return { ends: out.slice(0, at * 8), runs: kept };
+  return { ends: out.subarray(0, at * 8), runs: kept };
 }
 
 // Give every place of every block the level it needs for cells of `px` CSS pixels at most.
