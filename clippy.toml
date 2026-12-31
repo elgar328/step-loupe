@@ -1,0 +1,7 @@
+# These need a fused multiply-add, which wasm lacks and works out in software.
+disallowed-methods = [
+    { path = "f64::hypot", reason = "slow in wasm: use `tess::length`" },
+    { path = "f64::cbrt", reason = "slow in wasm" },
+    { path = "f64::mul_add", reason = "slow in wasm: multiply and add" },
+    { path = "f32::mul_add", reason = "slow in wasm: multiply and add" },
+]

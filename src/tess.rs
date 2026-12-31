@@ -420,20 +420,18 @@ impl Surface {
                         .map(|p| {
                             let d = sub(*p, o);
                             let up = dot(d, z);
-                            ((norm(sub(d, mul(z, up))) - major).hypot(up) - minor).abs()
+                            (length(norm(sub(d, mul(z, up))) - major, up) - minor).abs()
                         })
                         .sum()
                 };
-                let other = if loops.iter().all(|l| l.len() == 1) {
-                    inner && major > 0.0
-                } else {
-                    off(-major) < off(major)
-                };
-                let major = if major.abs() < minor && other {
-                    -major
-                } else {
-                    major
-                };
+                let crosses = major != 0.0 && major.abs() < minor;
+                let other = crosses
+                    && if loops.iter().all(|l| l.len() == 1) {
+                        inner && major > 0.0
+                    } else {
+                        off(-major) < off(major)
+                    };
+                let major = if other { -major } else { major };
                 // A sphere has no axis of its own: any clear of the boundary will do.
                 let (z, x) = if major == 0.0 {
                     clear_axis(o, z, x, loops)
@@ -541,13 +539,13 @@ impl Surface {
     fn place(&self, p: P3, size: f64, off: f64) -> Result<At, Unfilled> {
         let d = sub(p, self.o);
         let (px, py, pz) = (dot(d, self.x), dot(d, self.y), dot(d, self.z));
-        let rho = px.hypot(py);
+        let rho = length(px, py);
         let (away, a, h) = match self.shape {
             Shape::Net(_) => return Err(Unfilled::Surface),
             Shape::Plane => (pz, px, py),
             Shape::Cylinder { r } => (rho - r, py.atan2(px), pz),
             Shape::Cone { sin, cos, side } => {
-                if rho.hypot(pz) <= AT_APEX * size {
+                if norm(d) <= AT_APEX * size {
                     return Ok(At::Apex);
                 }
                 let w = pz * side;
@@ -559,7 +557,7 @@ impl Surface {
             }
             Shape::Round { major, minor, .. } => {
                 let u = rho - major;
-                let away = u.hypot(pz) - minor;
+                let away = length(u, pz) - minor;
                 if rho <= AT_APEX * size && away.abs() <= off {
                     return Ok(At::Apex);
                 }
@@ -1774,7 +1772,7 @@ fn ears(mesh: &mut FaceMesh, mut ring: Vec<((f64, f64), u32)>, across: f64) {
         let mut best: Option<(usize, f64)> = None;
         for i in 0..n {
             let (a, c) = (at(i + n - 1), at(i + 1));
-            let long = ((a.0 - c.0) * across).hypot(a.1 - c.1);
+            let long = length((a.0 - c.0) * across, a.1 - c.1);
             if best.is_some_and(|b| b.1 <= long) || turn([a, at(i), c]) <= 0.0 {
                 continue;
             }
@@ -2291,10 +2289,18 @@ pub fn norm(a: P3) -> f64 {
     dot(a, a).sqrt()
 }
 
+/// `norm` in the plane, in place of `f64::hypot`: wasm has no fused multiply-add, and
+/// `hypot` would take several, each worked out in software.
+#[inline(always)]
+pub fn length(x: f64, y: f64) -> f64 {
+    (x * x + y * y).sqrt()
+}
+
 #[inline(always)]
 fn lerp(a: P3, b: P3, t: f64) -> P3 {
     add(mul(a, 1.0 - t), mul(b, t))
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // they do not run in wasm
 mod tests;
