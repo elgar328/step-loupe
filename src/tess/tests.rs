@@ -1054,16 +1054,37 @@ fn refuses_bad_round_boundaries() {
         &[patch(0.0, 0.0, 1.0)],
         Unfilled::OffSurface,
     );
-    let through = [
-        on(1.0, 2.0, 0.0, 1.0),
-        on(1.0, 2.0, 0.0, (-0.5f64).acos()),
-        on(1.0, 2.0, 1.0, 1.0),
-    ];
+    // From one side of the point where a tube touches the axis to the other.
+    let through = path(
+        2.0,
+        2.0,
+        &[(0.0, 0.5 * PI), (0.0, 1.5 * PI), (1.0, 1.5 * PI)],
+    );
     refuses(
-        "through the axis",
-        round_of(1.0, 2.0),
-        &[through.to_vec()],
+        "through the point",
+        round_of(2.0, 2.0),
+        &[through],
         Unfilled::Apex,
+    );
+    let end = (-0.5f64).acos();
+    let spiral = path(
+        1.0,
+        2.0,
+        &[(0.0, end), (0.0, 0.5), (1.5 * TAU, 1.5), (1.5 * TAU, end)],
+    );
+    refuses(
+        "straight from pole to pole",
+        round_of(1.0, 2.0),
+        &[[(0.0, end), (0.0, -end), (1.0, 0.0)]
+            .map(|(a, h)| on(1.0, 2.0, a, h))
+            .to_vec()],
+        Unfilled::Apex,
+    );
+    refuses(
+        "more than a turn from pole to pole",
+        round_of(1.0, 2.0),
+        &[spiral],
+        Unfilled::Parity,
     );
     for (major, minor) in [
         (5.0, 0.0),
@@ -2532,4 +2553,269 @@ fn refuses_bad_nets() {
         &[eight],
         Unfilled::Crossing,
     );
+}
+
+/// A boundary with a corner at a pole, where the tube crosses the axis or touches it.
+#[test]
+fn round_corners_at_a_pole() {
+    for (major, minor) in [(1.0f64, 2.0), (-1.0, 2.0), (2.0, 2.0), (0.2, 3.0)] {
+        let end = (-major / minor).acos();
+        let low = 0.3 * end;
+        let all = part(major, minor, TAU, [-end, end]);
+        let carrier = round_of(major, minor);
+        // A pole is one point, however it was reckoned.
+        let snap = |p: &mut P3| {
+            if p[0].hypot(p[1]) < 1e-9 {
+                *p = [0.0, 0.0, minor * end.sin() * p[2].signum()];
+            }
+        };
+        let fills_one = |name: &str, carrier: &Carrier, loops: &[Vec<P3>], want: f64| {
+            let name = &format!("{major} {minor}: {name}");
+            let mut m = fill(carrier, loops, 0.0).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let got = area(&m);
+            assert!((got / want - 1.0).abs() < 0.012, "{name}: {got} not {want}");
+            let mut loops = loops.to_vec();
+            m.pos.iter_mut().for_each(snap);
+            loops.iter_mut().flatten().for_each(snap);
+            // As is a corner a little off it, but for rounding.
+            let close = |p: P3| p[0].hypot(p[1]) < 1e-2;
+            let near: Vec<P3> = loops
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|p| close(*p))
+                .collect();
+            for p in m.pos.iter_mut().filter(|p| close(**p)) {
+                if let Some(q) = near.iter().find(|q| norm(sub(**q, *p)) < 1e-12) {
+                    *p = *q;
+                }
+            }
+            let pos = &m.pos;
+            m.tri.retain(|t| {
+                [0, 1, 2]
+                    .iter()
+                    .all(|k| pos[t[*k] as usize] != pos[t[(k + 1) % 3] as usize])
+            });
+            // Two loops with a side in common have the very same slivers beside it.
+            if !name.contains("shared") {
+                check_rim(name, &m, &loops);
+            }
+            // Slivers between a side and its chords stand edge on, as beside any side
+            // along a meridian; they hold next to no area.
+            let turned = |t: &&[u32; 3]| {
+                let n = turn(corners(&m, **t));
+                t.iter().any(|i| dot(n, m.nor[*i as usize]) < 0.0)
+            };
+            let one = |t: &[u32; 3]| 0.5 * norm(turn(corners(&m, *t)));
+            let edge_on: f64 = m.tri.iter().filter(turned).map(one).sum();
+            assert!(edge_on < 1e-3 * got, "{name}: {edge_on} of {got} turned");
+            assert!(
+                m.nor.iter().all(|n| (norm(*n) - 1.0).abs() < 1e-12),
+                "{name}"
+            );
+        };
+        let fills_round = |name: &str, carrier: &Carrier, loops: &[Vec<P3>], want: f64| {
+            fills_one(name, carrier, loops, want);
+            // The lobe within the axis' crossing, whose normal is turned round.
+            if major < 0.0 {
+                let lobe = Carrier::Round {
+                    o: O,
+                    z: Z,
+                    x: X,
+                    major: -major,
+                    minor,
+                    inner: true,
+                };
+                let loops: Vec<_> = loops.iter().cloned().map(back).collect();
+                fills_one(&format!("lobe, {name}"), &lobe, &loops, want);
+            }
+        };
+        let wedge = |a: f64, b: f64, [t, u]: [f64; 2]| {
+            let mut l = walk(major, minor, &[(a, t), (b, t), (b, u), (a, u)]);
+            l.dedup_by(|p, q| norm(sub(*p, *q)) < 1e-12);
+            l
+        };
+        for wide in [0.01, 1.0, 0.5 * TAU, 4.5, 6.2] {
+            for from in [0.0, 2.9] {
+                for (what, t) in [
+                    ("top", [low, end]),
+                    ("bottom", [-end, low]),
+                    ("both", [-end, end]),
+                ] {
+                    let name = format!("{what} {wide} {from}");
+                    let l = wedge(from, from + wide, t);
+                    let want = part(major, minor, wide, t);
+                    fills_round(&name, &carrier, std::slice::from_ref(&l), want);
+                    if all - want > 0.05 * all {
+                        fills_round(&format!("{name} rest"), &carrier, &[back(l)], all - want);
+                    }
+                }
+            }
+        }
+        let t = [low, end];
+        // The seam of a cap ends at the pole. It is one edge, so its points are the very same.
+        let whole_rim = |a: f64| path(major, minor, &[(a, low), (a + TAU, low)]);
+        let cap = |a: f64| {
+            let mut l = whole_rim(a);
+            let seam = path(major, minor, &[(a, low), (a, end)]);
+            *l.last_mut().unwrap() = seam[0];
+            l.extend(&seam[1..]);
+            l.extend(seam[1..seam.len() - 1].iter().rev());
+            l
+        };
+        let seamed = cap(0.4);
+        let want = part(major, minor, TAU, t);
+        fills_round("cap", &carrier, std::slice::from_ref(&seamed), want);
+        fills_round("cap back", &carrier, &[back(seamed.clone())], want);
+        let cut = back(wedge(1.0, 2.5, [0.6 * end, end]));
+        let want = want - part(major, minor, 1.5, [0.6 * end, end]);
+        let both = [seamed, cut];
+        fills_round("a cut in a seamed cap", &carrier, &both, want);
+        let both = both.map(back);
+        fills_round("a cut in a seamed cap, back", &carrier, &both, want);
+        let mut all = vec![back(both[0].clone())];
+        all.extend([(1.0, 4.5), (5.0, 6.0)].map(|(a, b)| back(wedge(a, b, [0.6 * end, end]))));
+        let want = part(major, minor, TAU, t) - part(major, minor, 4.5, [0.6 * end, end]);
+        fills_round("cuts in a seamed cap", &carrier, &all, want);
+        let all: Vec<_> = all.into_iter().map(back).collect();
+        fills_round("cuts in a seamed cap, back", &carrier, &all, want);
+        // The cut's corner a little off the pole.
+        let size = extent([&both[0][..]]).unwrap();
+        let mut off = both;
+        for p in off[1].iter_mut().filter(|p| p[0].hypot(p[1]) < 1e-9) {
+            p[0] += 5e-5 * size;
+        }
+        let want = part(major, minor, TAU, t) - part(major, minor, 1.5, [0.6 * end, end]);
+        fills_round("a cut off the pole, back", &carrier, &off, want);
+        let rim = path(major, minor, &[(0.0, low), (TAU, low)]);
+        let cut = back(wedge(1.0, 2.5, [0.6 * end, end]));
+        let want = part(major, minor, TAU, t) - part(major, minor, 1.5, [0.6 * end, end]);
+        fills_round("a cut in a cap", &carrier, &[rim, cut], want);
+        let (u, v) = (0.5 * end, 0.7 * end);
+        let hole = back(walk(
+            major,
+            minor,
+            &[(0.3, u), (0.7, u), (0.7, v), (0.3, v)],
+        ));
+        let want = part(major, minor, 1.0, t) - part(major, minor, 0.4, [u, v]);
+        fills_round("a hole", &carrier, &[wedge(0.0, 1.0, t), hole], want);
+        // Several loops at one pole, narrow and wide, side by side and with one side in common.
+        for t in [t, [-end, low]] {
+            for sides in [
+                vec![(0.0, 1.0), (2.0, 3.0)],
+                vec![(0.0, 4.0), (4.2, 6.0)],
+                vec![(0.0, 0.5 * TAU), (4.0, 4.5)],
+                vec![(0.0, 1.0), (1.0, 2.5)],
+                vec![(5.0, 7.0), (1.0, 1.5), (2.0, 4.9)],
+            ] {
+                let close = |s: &(f64, f64)| (s.1 - sides[1].0).abs() < 1e-9;
+                let what = if close(&sides[0]) { "shared" } else { "apart" };
+                let wide: f64 = sides.iter().map(|s| s.1 - s.0).sum();
+                let mut all: Vec<_> = sides.iter().map(|s| wedge(s.0, s.1, t)).collect();
+                let want = part(major, minor, wide, t);
+                for _ in 0..2 {
+                    all.rotate_left(1);
+                    fills_round(
+                        &format!("wedges {what} {sides:?} {t:?}"),
+                        &carrier,
+                        &all,
+                        want,
+                    );
+                }
+                // The same as cuts in a cap, whose rim or seam bounds the rest.
+                let edge = if t[0] == low { t[0] } else { t[1] };
+                let rim = path(major, minor, &[(0.0, edge), (TAU, edge)]);
+                let rim = if t[0] == low { rim } else { back(rim) };
+                let near = if t[0] == low {
+                    [0.6 * end, end]
+                } else {
+                    [-end, -0.6 * end]
+                };
+                let mut all: Vec<_> = sides.iter().map(|s| back(wedge(s.0, s.1, near))).collect();
+                all.push(rim);
+                let want = part(major, minor, TAU, t) - part(major, minor, wide, near);
+                for _ in 0..2 {
+                    all.rotate_left(1);
+                    fills_round(
+                        &format!("cuts {what} {sides:?} {t:?}"),
+                        &carrier,
+                        &all,
+                        want,
+                    );
+                }
+            }
+        }
+        // Cuts with one side in common by two reckonings, where angles start too.
+        for off in [0.0, 1e-12, 0.9e-9, 3e-9, 1e-7, 1e-6] {
+            for off in [off, -off] {
+                for a in [0.0, 1.0] {
+                    let sides = [(a - 1.0, a + off), (a, a + 1.5)];
+                    let near = [0.6 * end, end];
+                    let mut all = vec![whole_rim(0.0)];
+                    all.extend(sides.map(|s| back(wedge(s.0, s.1, near))));
+                    let want = part(major, minor, TAU, t) - part(major, minor, 2.5, near);
+                    let name = format!("shared {a} {off}");
+                    fills_round(&name, &carrier, &all, want);
+                    let want = part(major, minor, 2.5, t);
+                    fills_round(&name, &carrier, &sides.map(|s| wedge(s.0, s.1, t)), want);
+                }
+            }
+        }
+        let mut one = path(major, minor, &[(0.0, low), (1.0, low), (1.0, end)]);
+        one.extend(path(
+            major,
+            minor,
+            &[(2.0, end), (2.0, low), (3.0, low), (3.0, end)],
+        ));
+        one.extend(path(major, minor, &[(0.0, end), (0.0, low)]));
+        let want = 2.0 * part(major, minor, 1.0, t);
+        fills_round("two wedges in one", &carrier, &[one], want);
+        // The corner is written a little off the pole, in points that go round it.
+        let size = extent([&wedge(0.0, 1.0, t)[..]]).unwrap();
+        for off in [1e-7, 1e-5, 5e-5] {
+            for turned in [false, true] {
+                let mut l = wedge(0.0, 1.0, t);
+                let k = l.iter().position(|p| p[0].hypot(p[1]) < 1e-9).unwrap();
+                let p = l[k];
+                let mut near = [[-1.0, 0.3], [0.2, -1.0], [0.5, 0.5]]
+                    .map(|[x, y]| [p[0] + x * off * size, p[1] + y * off * size, p[2]]);
+                if turned {
+                    near.reverse();
+                }
+                l.splice(k..=k, near);
+                let want = part(major, minor, 1.0, t);
+                fills_round(&format!("off {off} {turned}"), &carrier, &[l], want);
+            }
+        }
+        // A face far smaller than the tube, as good as flat.
+        for high in [2e-6, 1e-8, 5e-11] {
+            if major != minor {
+                let l = wedge(0.0, 1.0, [end - high, end]);
+                let want = 0.5 * (minor * high).powi(2) * end.sin();
+                let got = area(&fill(&carrier, &[l], 0.0).unwrap());
+                assert!((got / want - 1.0).abs() < 0.012, "{major} {high}: {got}");
+            }
+        }
+        // Next to the pole the loop has points on the widest circle, or past it. Which pole
+        // it is at tells the point there, not they.
+        if major != minor {
+            for h in [0.0, -0.2] {
+                let l: Vec<P3> = [(0.0, h), (0.25, h), (0.5, h), (0.0, end)]
+                    .map(|(a, h)| on(major, minor, a, h))
+                    .to_vec();
+                let least = l[0][2] - 1e-9;
+                let m = fill(&carrier, &[l], 0.0).unwrap_or_else(|e| panic!("{h}: {e:?}"));
+                assert!(m.pos.iter().all(|p| p[2] >= least), "{major} {h}");
+            }
+        }
+        // All of a loop is near the pole, which it goes round. A tube that only touches the
+        // axis is too thin there to tell angles.
+        if major != minor {
+            let rim = path(major, minor, &[(0.0, low), (TAU, low)]);
+            let tiny = end - 5e-5 * size / minor;
+            let ring = back(path(major, minor, &[(0.0, tiny), (TAU, tiny)]));
+            let want = part(major, minor, TAU, t);
+            fills_round("a tiny hole", &carrier, &[rim, ring], want);
+        }
+    }
 }
