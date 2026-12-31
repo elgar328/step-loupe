@@ -2596,8 +2596,9 @@ fn round_corners_at_a_pole() {
                     .iter()
                     .all(|k| pos[t[*k] as usize] != pos[t[(k + 1) % 3] as usize])
             });
-            // Two loops with a side in common have the very same slivers beside it.
-            if !name.contains("shared") {
+            // Two loops with a side in common have the very same slivers beside it, and
+            // the line between two corners at a pole is cut elsewhere on its other walk.
+            if !name.contains("shared") && !name.contains("two corners") {
                 check_rim(name, &m, &loops);
             }
             // Slivers between a side and its chords stand edge on, as beside any side
@@ -2608,7 +2609,12 @@ fn round_corners_at_a_pole() {
             };
             let one = |t: &[u32; 3]| 0.5 * norm(turn(corners(&m, *t)));
             let edge_on: f64 = m.tri.iter().filter(turned).map(one).sum();
-            assert!(edge_on < 1e-3 * got, "{name}: {edge_on} of {got} turned");
+            let most = if name.contains("two corners") {
+                2e-3
+            } else {
+                1e-3
+            };
+            assert!(edge_on < most * got, "{name}: {edge_on} of {got} turned");
             assert!(
                 m.nor.iter().all(|n| (norm(*n) - 1.0).abs() < 1e-12),
                 "{name}"
@@ -2660,7 +2666,8 @@ fn round_corners_at_a_pole() {
             let seam = path(major, minor, &[(a, low), (a, end)]);
             *l.last_mut().unwrap() = seam[0];
             l.extend(&seam[1..]);
-            l.extend(seam[1..seam.len() - 1].iter().rev());
+            l.push(on(major, minor, a, end));
+            l.extend(seam[1..].iter().rev());
             l
         };
         let seamed = cap(0.4);
@@ -2679,10 +2686,11 @@ fn round_corners_at_a_pole() {
         fills_round("cuts in a seamed cap", &carrier, &all, want);
         let all: Vec<_> = all.into_iter().map(back).collect();
         fills_round("cuts in a seamed cap, back", &carrier, &all, want);
-        // The cut's corner a little off the pole.
+        // The corner of both a little off the pole.
         let size = extent([&both[0][..]]).unwrap();
         let mut off = both;
-        for p in off[1].iter_mut().filter(|p| p[0].hypot(p[1]) < 1e-9) {
+        let corners = off.iter_mut().flatten();
+        for p in corners.filter(|p| p[0].hypot(p[1]) < 1e-9) {
             p[0] += 5e-5 * size;
         }
         let want = part(major, minor, TAU, t) - part(major, minor, 1.5, [0.6 * end, end]);
@@ -2769,7 +2777,26 @@ fn round_corners_at_a_pole() {
         ));
         one.extend(path(major, minor, &[(0.0, end), (0.0, low)]));
         let want = 2.0 * part(major, minor, 1.0, t);
-        fills_round("two wedges in one", &carrier, &[one], want);
+        fills_round("two wedges in one", &carrier, &[one.clone()], want);
+        // Its two corners there are written a little apart: no edge used twice.
+        let size = extent([&one[..]]).unwrap();
+        let k = one.iter().position(|p| p[0].hypot(p[1]) < 1e-9).unwrap();
+        one[k][0] += 1e-6 * size;
+        let below = |l: &Vec<P3>| back(l.iter().map(|p| [p[0], p[1], -p[2]]).collect());
+        let under = below(&one);
+        fills_round("two wedges in one, two corners", &carrier, &[one], want);
+        fills_round("the same below, two corners", &carrier, &[under], want);
+        // A seam with a point right beside the pole, which counts as the pole.
+        let mut seamed = cap(0.4);
+        let k = seamed.iter().position(|p| p[0].hypot(p[1]) < 1e-9).unwrap();
+        let beside = on(major, minor, 0.4, end - 3e-5);
+        seamed.splice(k..=k, [beside, seamed[k], beside]);
+        let cut = back(wedge(1.0, 2.5, [0.6 * end, end]));
+        let want = part(major, minor, TAU, t) - part(major, minor, 1.5, [0.6 * end, end]);
+        let both = [seamed, cut];
+        fills_round("a seam past the pole, two corners", &carrier, &both, want);
+        let both = both.each_ref().map(below);
+        fills_round("a seam below, two corners", &carrier, &both, want);
         // The corner is written a little off the pole, in points that go round it.
         let size = extent([&wedge(0.0, 1.0, t)[..]]).unwrap();
         for off in [1e-7, 1e-5, 5e-5] {

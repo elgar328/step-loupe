@@ -750,6 +750,11 @@ fn boundary(
             raw.push(Raw::new(tail, (end, top, head.2), li));
         }
     }
+    if round {
+        // Before the pieces along a pole: those of one loop may join the same two points
+        // both ways, and are no seam.
+        mark_seams(&mut raw);
+    }
     if let Some(ends) = surface.ends() {
         raw.extend(along_poles(&visits, ends, flip));
     }
@@ -1226,7 +1231,6 @@ fn round_bands(
     if major.abs() + minor > 1e12 * size {
         return Err(Unfilled::Vast);
     }
-    mark_seams(&mut raw);
     let rise = surface.rise();
     // Angles start, and a closed tube is cut, where the boundary has no points.
     let a0 = widest_gap(raw.iter().map(|s| s.a[0]).collect(), TURN);
