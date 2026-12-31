@@ -2817,10 +2817,23 @@ fn round_corners_at_a_pole() {
         // A face far smaller than the tube, as good as flat.
         for high in [2e-6, 1e-8, 5e-11] {
             if major != minor {
-                let l = wedge(0.0, 1.0, [end - high, end]);
-                let want = 0.5 * (minor * high).powi(2) * end.sin();
-                let got = area(&fill(&carrier, &[l], 0.0).unwrap());
-                assert!((got / want - 1.0).abs() < 0.012, "{major} {high}: {got}");
+                // At any angle, as one reckoned twice must meet itself: at the pole, and
+                // where a rim comes round to its start.
+                for a in (0..12).map(|i| 1.13 * f64::from(i) - 7.0) {
+                    let rim = |h: f64| path(major, minor, &[(a, h), (a + TAU, h)]);
+                    let (low, mid) = (end - high, end - 0.5 * high);
+                    for (what, loops, wide) in [
+                        ("wedge", vec![wedge(a, a + 1.0, [low, end])], 1.0),
+                        ("cap", vec![rim(low)], TAU),
+                        ("ring", vec![rim(low), back(rim(mid))], 0.75 * TAU),
+                    ] {
+                        let name = format!("{major} {what} {high} {a}");
+                        let want = 0.5 * wide * (minor * high).powi(2) * end.sin();
+                        let m = fill(&carrier, &loops, 0.0);
+                        let got = area(&m.unwrap_or_else(|e| panic!("{name}: {e:?}")));
+                        assert!((got / want - 1.0).abs() < 0.012, "{name}: {got}");
+                    }
+                }
             }
         }
         // Next to the pole the loop has points on the widest circle, or past it. Which pole

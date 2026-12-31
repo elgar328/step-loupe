@@ -1253,6 +1253,12 @@ fn round_bands(
         s.h = s.h.map(|h| h - low);
     }
     let mut raw = one_turn(raw);
+    // One angle reckoned twice, a turn apart or along a pole, is off by its rounding. On a
+    // surface vast against the face that is more than `turn_snap` allows for.
+    let off = 4.0 * f64::EPSILON * TURN;
+    if turn_snap(surface, size) < off {
+        level(&mut raw, off, Some(TURN), |s| &mut s.a);
+    }
     let (bottom, top) = match rise {
         Some(turn) => (0.0, turn),
         None => {
