@@ -384,6 +384,71 @@ fn cones() {
     fills("narrowing", narrowing, &[base(0.4)], whole);
 }
 
+/// Files hold cones as good as a cylinder or a plane, down to the angle's last digit.
+#[test]
+fn cones_near_their_limits() {
+    for half in [0.0f64, 1e-300, 1e-12, 3.3e-7, 9.9e-7, 1.1e-6, 1e-5] {
+        for half in [half, -half] {
+            // Placed on the face, and where the radius is half as much or half as much again.
+            let far = -(0.5 / half.tan().abs()).min(1e6);
+            for (at, r) in [(0.0, 1.0), (far, 1.0 + far * half.tan())] {
+                let (o, z, x) = ([0.0, 0.0, at], Z, X);
+                let carrier = Carrier::Cone { o, z, x, r, half };
+                let on = |a: f64, h: f64| {
+                    let r = 1.0 + h * half.tan();
+                    [r * a.cos(), r * a.sin(), h]
+                };
+                let turn = |h: f64| (0..N).map(|i| on(TAU * i as f64 / N as f64, h)).collect();
+                let name = format!("{half:e} from {at}");
+                fills(&name, carrier, &[turn(0.0), turn(3.0)], 6.0 * PI);
+                let carrier = Carrier::Cone { o, z, x, r, half };
+                let mut part: Vec<P3> = (0..=20).map(|i| on(f64::from(i) * 0.1, 0.0)).collect();
+                part.extend((0..=20).rev().map(|i| on(f64::from(i) * 0.1, 3.0)));
+                fills(&name, carrier, &[part], 6.0);
+                // It is no cylinder of any radius.
+                let carrier = Carrier::Cone { o, z, x, r, half };
+                let wide = [ring(1.2, 0.0, 0.0), ring(1.2, 3.0, 0.0)];
+                refuses(&name, carrier, &wide, Unfilled::OffSurface);
+            }
+        }
+    }
+    // Placed where its radius would be below 0, as an offset inwards may be.
+    let (o, z, x, half) = ([0.0, 0.0, -4e6], Z, X, 5e-7f64);
+    let r = 1.0 - 4e6 * half.tan();
+    let carrier = Carrier::Cone { o, z, x, r, half };
+    let tube = [ring(1.0, 0.0, 0.0), ring(1.0, 3.0, 0.3)];
+    fills("placed past its apex", carrier, &tube, 6.0 * PI);
+    // A small face far out on a cone as good as a plane.
+    for off in [-5e-10, 0.0, 5e-10] {
+        let (o, z, x, half) = (O, Z, X, PI / 2.0 - off);
+        let carrier = Carrier::Cone {
+            o,
+            z,
+            x,
+            r: 1e8,
+            half,
+        };
+        let plate = square(1e8, 0.0, 1.0);
+        fills(&format!("far out, {off:e}"), carrier, &[plate], 1.0);
+    }
+    for off in [-5e-10, 0.0, 1e-300, 1e-12, 3.3e-7, 9.9e-7, 1.1e-6, 1e-5] {
+        let half = PI / 2.0 - off;
+        for sign in [1.0, -1.0] {
+            let cone = || cone_of(1.0, sign * half);
+            let at = |r: f64| (r - 1.0) / (sign * half).tan();
+            let rims = [ring(1.0, 0.0, 0.0), ring(2.0, at(2.0), 0.3)];
+            let name = format!("90° less {off:e}, {sign}");
+            fills(&name, cone(), &rims, 3.0 * PI);
+            let tip = || cone_of(0.0, sign * half);
+            let whole = [ring(2.0, 2.0 / (sign * half).tan(), 0.3), vec![O]];
+            fills(&name, tip(), &whole, 4.0 * PI);
+            fills(&name, tip(), &whole[..1], 4.0 * PI);
+            let high = [ring(1.0, 0.5, 0.0), ring(2.0, 0.5, 0.3)];
+            refuses(&name, cone(), &high, Unfilled::OffSurface);
+        }
+    }
+}
+
 /// The digits a file is written with overshoot a corner against an upright side.
 #[test]
 fn overshot_corners() {
@@ -683,9 +748,12 @@ fn refuses_surfaces_that_are_none() {
     };
     let tube = [ring(1.0, 0.0, 0.0), ring(1.0, 1.0, 0.0)];
     let disk = [ring(1.0, 0.0, 0.0), ring(2.0, 0.0, 0.0)];
-    bad("half angle 0", cone_of(1.0, 0.0), &tube);
-    bad("half angle 1e-7", cone_of(1.0, 1e-7), &tube);
-    bad("half angle 90°", cone_of(1.0, PI / 2.0), &disk);
+    bad(
+        "half angle 90.001°",
+        cone_of(1.0, 1.00001 * PI / 2.0),
+        &disk,
+    );
+    bad("narrow, of a negative radius", cone_of(-1.0, 1e-7), &tube);
     bad("half angle NaN", cone_of(1.0, f64::NAN), &tube);
     let at = |z: f64| ring(z * 0.5f64.tan() - 1.0, z, 0.0);
     bad(

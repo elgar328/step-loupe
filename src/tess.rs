@@ -139,6 +139,9 @@ const AT_APEX: f64 = 1e-6;
 /// The same on a round surface, for a corner of a loop: the angle of a point this near
 /// tells nothing but how the file was rounded.
 const AT_POLE: f64 = 1e-4;
+/// The half angle below which a cone is a cylinder: over a face its radius changes by less
+/// than this by the face's size, and its apex is too far away to measure from.
+pub const NARROW: f64 = 1e-6;
 /// The area that may lie on a loop's wrong side, by the square of the face's
 /// size: the digits a file is written with can make a boundary overshoot a corner.
 const CROSS: f64 = 1e-5;
@@ -377,13 +380,19 @@ impl Surface {
                 (o, z, x, Shape::Cylinder { r })
             }
             Carrier::Cone { o, z, x, r, half } => {
-                let angles = 1e-6..TURN / 4.0 - 1e-6;
+                if half.abs() < NARROW {
+                    let along = loops.iter().flatten().map(|p| dot(sub(*p, o), z));
+                    let points = loops.iter().map(Vec::len).sum::<usize>().max(1);
+                    let r = r + along.sum::<f64>() / points as f64 * half.tan();
+                    return Surface::new(&Carrier::Cylinder { o, z, x, r }, loops);
+                }
                 // A radius that is no number leaves no apex, which is checked below.
-                if r < 0.0 || !angles.contains(&half.abs()) {
+                if r < 0.0 || half.is_nan() || half.abs() > TURN / 4.0 + SNAP {
                     return None;
                 }
                 let z = mul(z, half.signum());
-                let half = half.abs();
+                // Past a right angle by its last digit it would open the other way.
+                let half = half.abs().min(TURN / 4.0);
                 let o = sub(o, mul(z, r / half.tan()));
                 let along: f64 = loops.iter().flatten().map(|p| dot(sub(*p, o), z)).sum();
                 let (sin, cos) = half.sin_cos();

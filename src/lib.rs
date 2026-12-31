@@ -1802,6 +1802,8 @@ fn offset(mut basis: Carrier, by: f64) -> Carrier {
     match &mut basis {
         Carrier::Plane { o, z, .. } => *o = add(*o, mul(*z, by)),
         Carrier::Cylinder { r, .. } => *r += by,
+        // One next to a cylinder would have to go too far along its axis.
+        Carrier::Cone { r, half, .. } if half.abs() < tess::NARROW => *r += by / half.cos(),
         // Along the axis: its radius where it is placed may be 0.
         Carrier::Cone { o, z, half, .. } => *o = sub(*o, mul(*z, by / half.sin())),
         // Within the axis' crossing the normal points into the tube.
@@ -2399,6 +2401,13 @@ END-ISO-10303-21;
                 -0.5,
                 patch_on(cone),
                 (2.5 * sin / cos - 0.5 * cos) / cos,
+            ),
+            // As good as a cylinder.
+            (
+                "CONICAL_SURFACE('',#5,1.,0.)",
+                1.0,
+                patch_on(|a, z| around(2.0, a, z)),
+                2.0,
             ),
             (
                 "SPHERICAL_SURFACE('',#5,1.)",
