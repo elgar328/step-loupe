@@ -323,6 +323,20 @@ impl std::io::Read for SourceReader<'_> {
     }
 }
 
+/// The most characters of a message. It may quote the file, where a word can be as long as
+/// the file is: Safari hangs on one of some millions.
+const MESSAGE: usize = 500;
+
+/// What step-io says, cut where it gets too long to read.
+fn message(text: &impl ToString) -> String {
+    let mut text = text.to_string();
+    if let Some((end, _)) = text.char_indices().nth(MESSAGE) {
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
+
 /// Read the file from `source` into `sink`. When `helped`, some of its faces go to a
 /// helper, and `placed` says when it has them all, unless the file cannot be read.
 #[wasm_bindgen]
@@ -335,7 +349,7 @@ pub fn load_step(source: &Source, sink: &Sink, helped: bool) {
                 e => format!("parse failed: {e}"),
             };
             let mut json = Json::new(sink);
-            json.value(&serde_json::json!({ "ok": false, "error": error }));
+            json.value(&serde_json::json!({ "ok": false, "error": message(&error) }));
             json.flush();
             return;
         }
@@ -350,7 +364,7 @@ pub fn load_step(source: &Source, sink: &Sink, helped: bool) {
         dropped: rep
             .dropped
             .iter()
-            .map(|(id, r)| (*id, r.to_string()))
+            .map(|(id, r)| (*id, message(r)))
             .collect(),
         norm: rep
             .normalized
@@ -362,7 +376,7 @@ pub fn load_step(source: &Source, sink: &Sink, helped: bool) {
             .iter()
             .map(|(id, note)| (*id, (*note).to_string()))
             .collect(),
-        parse_warnings: rep.parse_warnings.iter().map(ToString::to_string).collect(),
+        parse_warnings: rep.parse_warnings.iter().map(message).collect(),
     };
 
     let scene = model.scene();
@@ -628,7 +642,7 @@ pub fn load_step(source: &Source, sink: &Sink, helped: bool) {
         .then(|| "the model is too large to show: part of it was left out".to_string());
     let warnings: Vec<String> = short
         .into_iter()
-        .chain(scene.warnings().iter().map(ToString::to_string))
+        .chain(scene.warnings().iter().map(message))
         .collect();
     json.value(&warnings);
     if b.short {
@@ -3213,6 +3227,20 @@ END-ISO-10303-21;
                 assert_eq!(faces.iter().map(|r| lit(&r)).sum::<usize>(), 1);
             }
         });
+    }
+
+    /// A message that quotes a word without end is cut, between two characters; others stay.
+    #[test]
+    fn long_messages() {
+        let fits = "é".repeat(MESSAGE);
+        assert_eq!(message(&fits), fits);
+        assert_eq!(message(&format!("{fits}x")), format!("{fits}…"));
+        let Err(e) = step_io::read("x".repeat(100_000).as_bytes()) else {
+            panic!("no STEP file");
+        };
+        assert!(e.to_string().len() > 100_000);
+        let told = message(&e);
+        assert!(told.contains("line 1, column 1") && told.chars().count() == MESSAGE + 1);
     }
 
     /// With a helper the model comes out the same, once its rows stand where the reader
