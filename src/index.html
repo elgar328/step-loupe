@@ -1051,9 +1051,9 @@ function showBase() {
 // opacity alone, and the model is not drawn again for it. One pixel to a CSS pixel is
 // enough, as the shade is soft, and keeps it small.
 const SHADE_REST = 120;                 // ms at rest before it is worked out
-const SHADE_IN = 0.35, SHADE_OUT = 0.12; // seconds
-const SHADE_REACH = 0.05; // how far a surface shades another, of the view's height
-const SHADE_POWER = 1.2;  // how dark
+const SHADE_IN = 3, SHADE_OUT = 0.12; // seconds
+const SHADE_REACH = 0.02; // how far a surface shades another, of the view's height
+const SHADE_POWER = 0.6;  // how dark
 const shade = document.createElement('canvas'), shade2d = shade.getContext('2d');
 shade.id = 'shade';
 view.prepend(shade); // over the picture, under what else is placed over it
@@ -1207,7 +1207,7 @@ function drawShade() {
     camera.updateProjectionMatrix();
   }
   shade2d.putImageData(image, 0, 0); // upside down, which the style sheet undoes
-  shade.style.transition = `opacity ${SHADE_IN}s ease-out`;
+  shade.style.transition = `opacity ${SHADE_IN}s ease-in-out`;
   shade.style.opacity = 1;
   shaded = true;
 }
