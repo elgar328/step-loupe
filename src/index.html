@@ -2167,9 +2167,12 @@ const lookTarget = new THREE.WebGLRenderTarget(LOOK_SIZE, LOOK_SIZE, { minFilter
 let levelled = false, looked = 0;    // are there levels, and from how many sides it was looked at
 let seenFrom = '', seenWay = null;   // the view last looked at, and its direction
 let seenTimer = 0, roundTimer = 0;   // for the look at the view, and for those from all round
-let lookPixels = null, lookMs = 0;   // and the ms a look takes
+let lookMs = 0;                      // from the start of a look until its picture is here
+let flight = null;                   // the fence of a picture on its way from the card, see readLater
+let lookBuffer = null, lookPixels = null; // what it comes by, and in
 function forgetSeen() {
   clearTimeout(seenTimer); clearTimeout(roundTimer); roundTimer = 0;
+  dropFlight();
   looked = 0; seenFrom = '';
   for (const { blocks } of bodies) for (const { seen } of blocks || []) seen?.fill(0);
 }
@@ -2183,53 +2186,57 @@ function sightNow() {
   return (bits) => (!bits ? 0 : bits & view ? 1 : bits & near ? (view ? 0.1 : 1) : 0.01);
 }
 const canLook = () => levelled && look() === SOLID && bodies.some((b) => b.blocks) && !renderer.getContext().isContextLost();
-// After each drawing and when the view is let go: looks at the view once it rests.
+// After each drawing, when the view is let go, and when a look is done: looks at the view
+// once it rests.
 function checkSeen() {
   lookRound();
   clearTimeout(seenTimer);
-  if (held || rough || !canLook()) return;
+  if (flight || held || rough || !canLook()) return;
   const from = [camera.id, view.clientWidth, view.clientHeight, ...camera.matrixWorld.elements, ...camera.projectionMatrix.elements].join();
   if (from === seenFrom) return;
   seenTimer = setTimeout(() => {
-    if (held || rough || drawing || !canLook()) return;
-    for (const { blocks } of bodies) for (const { seen } of blocks || []) seen?.forEach((bits, i) => { seen[i] = bits & ~IN_VIEW; });
-    lookFrom(camera, IN_VIEW | ONCE);
-    seenFrom = from; seenWay = camera.getWorldDirection(new THREE.Vector3()).negate();
+    if (flight || held || rough || drawing || !canLook()) return;
+    const way = camera.getWorldDirection(new THREE.Vector3()).negate(); // it may have turned on by then
+    lookFrom(camera, IN_VIEW | ONCE, () => {
+      for (const { blocks } of bodies) for (const { seen } of blocks || []) seen?.forEach((bits, i) => { seen[i] = bits & ~IN_VIEW; });
+      seenFrom = from; seenWay = way;
+    });
   }, restFor(LOOK_REST));
 }
 // From all round, one look at a time. Who turns the view as soon as the model shows, and
 // hardly rests, needs these the most: so they go on while it moves, a frame lost now and
 // then, unless the card is slow.
 function lookRound() {
-  if (roundTimer || looked === ROUND_ABOUT.length || !canLook()) return;
+  if (flight || roundTimer || looked === ROUND_ABOUT.length || !canLook()) return;
   roundTimer = setTimeout(() => {
     roundTimer = 0;
     // The first look also makes the shader. A drawing once the view rests comes here again.
     const slow = allMs > 2 * SLOW || enough < ENOUGH || (looked > 1 && lookMs > LOOK_LONG);
-    if (!canLook() || ((held || rough) && slow)) return;
+    if (flight || !canLook() || ((held || rough) && slow)) return;
     const { center, radius } = (shownBox || modelBox).getBoundingSphere(new THREE.Sphere()), way = ROUND_ABOUT[looked];
     const eye = new THREE.OrthographicCamera(-radius, radius, radius, -radius, radius * 0.5, radius * 3.5);
     if (Math.abs(way.y) > 0.9) eye.up.set(1, 0, 0);
     eye.position.copy(center).addScaledVector(way, radius * 2);
     eye.lookAt(center);
     const began = performance.now();
-    lookFrom(eye, 1 << looked);
-    const ms = performance.now() - began;
-    lookMs = looked > 1 ? Math.min(lookMs, ms) : ms;
-    looked++;
-    lookRound();
+    lookFrom(eye, 1 << looked, () => {
+      const ms = performance.now() - began;
+      if (!document.hidden) lookMs = looked > 1 ? Math.min(lookMs, ms) : ms;
+      looked++;
+    });
   }, Math.max(LOOK_REST, 3 * lookMs));
 }
-function lookFrom(eye, bits) {
+// Marks with `bits` what `eye` sees, once that is known; `arrived` is called just before.
+function lookFrom(eye, bits, arrived) {
   const was = camera, others = [], faces = [], blocks = [null];
-  lookPixels ||= new Uint8Array(LOOK_SIZE * LOOK_SIZE * 4);
   eye.updateMatrixWorld();
   try {
     camera = eye;
     showCoarse(true);
     const which = new Map();
     for (const b of bodies) for (const block of b.blocks || []) for (const { base } of block.list) {
-      if (block.seen && base.n) for (const o of base.objs) if (o.material === M.face) which.set(o, blocks.push({ block, base }) - 1);
+      // The next drawing puts other places in `base`.
+      if (block.seen && base.n) for (const o of base.objs) if (o.material === M.face) which.set(o, blocks.push({ seen: block.seen, places: base.places.slice(0, base.n) }) - 1);
     }
     scene.traverseVisible((o) => {
       if (!o.material) return;
@@ -2243,7 +2250,6 @@ function lookFrom(eye, bits) {
     scene.overrideMaterial = lookMaterial;
     renderer.setRenderTarget(lookTarget);
     renderer.render(scene, eye);
-    renderer.readRenderTargetPixels(lookTarget, 0, 0, LOOK_SIZE, LOOK_SIZE, lookPixels);
   } finally {
     renderer.setRenderTarget(null);
     scene.overrideMaterial = null;
@@ -2252,13 +2258,51 @@ function lookFrom(eye, bits) {
     camera = was;
     showWhole();
   }
-  let last = 0;
-  for (const told of new Uint32Array(lookPixels.buffer)) {
-    if (told === last) continue;
-    last = told;
-    const hit = blocks[told & 65535];
-    if (hit) hit.block.seen[hit.base.places[told >>> 16]] |= bits;
-  }
+  readLater(lookTarget, (pixels) => {
+    arrived();
+    let last = 0;
+    for (let i = 0; i < pixels.length; i++) {
+      const told = pixels[i];
+      if (told === last) continue;
+      last = told;
+      const hit = blocks[told & 65535];
+      if (hit) hit.seen[hit.places[told >>> 16]] |= bits;
+    }
+    checkSeen();
+  });
+}
+// Calls `done` with the picture in `target`, a number for each pixel, when the card has drawn
+// it: to read it at once is to wait for all that the card still has to do, a frame or two
+// while the view moves. One picture at a time, so look at `flight` first. If the context
+// is lost it never comes, and the next drawing begins anew.
+function readLater(target, done) {
+  const gl = renderer.getContext(), n = target.width * target.height;
+  renderer.setRenderTarget(target);
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, lookBuffer ||= gl.createBuffer());
+  gl.bufferData(gl.PIXEL_PACK_BUFFER, n * 4, gl.STREAM_READ);
+  gl.readPixels(0, 0, target.width, target.height, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  renderer.setRenderTarget(null);
+  const fence = flight = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  if (!fence) return;
+  gl.flush();
+  const check = () => {
+    if (flight !== fence) return; // dropped
+    const state = gl.clientWaitSync(fence, 0, 0);
+    if (state === gl.TIMEOUT_EXPIRED) return setTimeout(check, 2);
+    dropFlight();
+    if (state === gl.WAIT_FAILED) return;
+    if (!(lookPixels?.length >= n)) lookPixels = new Uint32Array(n);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, lookBuffer);
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, lookPixels, 0, n);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    done(lookPixels.subarray(0, n));
+  };
+  setTimeout(check);
+}
+function dropFlight() {
+  if (flight) renderer.getContext().deleteSync(flight);
+  flight = null;
 }
 
 // ---- up axis ----
@@ -3113,7 +3157,7 @@ canvas.addEventListener('click', (e) => {
 canvas.addEventListener('pointercancel', endPress);
 canvas.addEventListener('pointerleave', endLook);
 canvas.addEventListener('wheel', endLook, { passive: true });
-canvas.addEventListener('webglcontextlost', () => dropPicks());
+canvas.addEventListener('webglcontextlost', () => { dropPicks(); dropFlight(); lookBuffer = null; });
 window.addEventListener('resize', endLook);
 // The menu in the view is for the solid under the pointer, or for what is selected if that
 // is a solid or a part that holds it.
