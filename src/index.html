@@ -580,12 +580,13 @@ self.onmessage = (e) => {
     self.postMessage({ geom, refused }, geom.flat().map((a) => a.buffer));
   };
 };`], { type: 'text/javascript' }));
+// Phones and tablets, which have little memory for a page.
+const HANDHELD = matchMedia('(pointer: coarse)').matches;
 // A helper takes a quarter off the time of a large file and next to nothing off a small
 // one's. One is the most that leaves the memory of opening a file about where it was, as
-// Workers that have ended give theirs back late. None on phones and tablets, which have
-// little of it.
+// Workers that have ended give theirs back late. None on phones and tablets.
 const HELP_FROM = 4 << 20; // bytes of a file
-const helps = (file) => file.size >= HELP_FROM && navigator.hardwareConcurrency >= 4 && !matchMedia('(pointer: coarse)').matches;
+const helps = (file) => file.size >= HELP_FROM && navigator.hardwareConcurrency >= 4 && !HANDHELD;
 
 // What readStep resolves to when a newer read took its place.
 const CANCELLED = Symbol('cancelled');
@@ -696,7 +697,7 @@ const SETTLE = 200;
 let drawing = false, coarse = false, settling = 0, held = false, rough = false;
 function settle() {
   clearTimeout(settling);
-  if (rough && !held) settling = setTimeout(() => redraw(), SETTLE);
+  if (rough && !held) settling = setTimeout(() => redraw(), restFor(SETTLE));
 }
 function redraw(moving = false) {
   coarse ||= moving;
@@ -707,13 +708,72 @@ function redraw(moving = false) {
     rough = coarse && showCoarse();
     drawing = coarse = false;
     light.position.copy(LIGHT_FROM).applyQuaternion(camera.quaternion);
+    const began = performance.now();
     renderer.render(scene, camera);
+    timeFrame(began);
     if (rough) showWhole();
     settle();
     checkShade();
+    checkSeen();
   });
 }
 renderer.domElement.addEventListener('webglcontextrestored', () => { takeFirst(); redraw(); });
+
+// ---- how fast the graphics card is ----
+// A phone may take ten times as long as a desktop computer for the same triangles. render()
+// returns long before they are drawn, so a fence tells when they are, for one frame at a time.
+// From that comes how many triangles a frame may have while the view moves (`enough`, see
+// pickLevels), and how long the view has to rest before all of a large model is drawn.
+const SLOW = 50, GOAL = 35, QUICK = 22; // ms until a frame is done: too long, aimed at, with time to spare
+const FEWEST = 5e5;                     // triangles a frame, which any card can draw
+let enough = Infinity, allMs = 0;       // `allMs`: what all of the model takes, 0 while not known
+let timing = false, late = 0, since = 0, sent = false, paces = []; // `sent`: the model has been drawn once
+function timeFrame(began) {
+  const gl = renderer.getContext(), tris = renderer.info.render.triangles, mine = bodies, moving = rough, form = shapes, kind = look();
+  if (!moving) speedUp();
+  if (timing || tris < FEWEST / 10 || !renderer.capabilities.isWebGL2) return;
+  const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  if (!fence) return; // the context is lost
+  gl.flush();
+  timing = true;
+  const check = () => {
+    const state = gl.clientWaitSync(fence, 0, 0);
+    if (state === gl.TIMEOUT_EXPIRED) return setTimeout(check, 2);
+    timing = false;
+    gl.deleteSync(fence);
+    const ms = performance.now() - began;
+    if (state === gl.WAIT_FAILED || mine !== bodies || document.hidden) return;
+    if (moving) { if (levelled) slowDown(ms, tris, began); }
+    else if (tris >= HEAVY && form === shapes && kind === look()) {
+      // The first time it also goes to the card, which takes up to ten times as long.
+      if (sent) allMs = Math.min(allMs || Infinity, ms);
+      sent = true;
+    }
+  };
+  setTimeout(check);
+}
+// Two late frames in a row, as one may be late for what it sent to the card. Frames begun
+// before the last change say nothing of it.
+function slowDown(ms, tris, began) {
+  if (began < since) return;
+  paces.push(ms);
+  late = ms > SLOW ? late + 1 : 0;
+  if (late < 2) return;
+  enough = Math.max(FEWEST, Math.min(enough, tris * Math.max(0.4, GOAL / ms))); // it may not get as low as asked
+  late = 0; paces = []; since = performance.now();
+}
+// Only once the view rests, and not when it is let go, as each step of a wheel is: parts that change their form while it turns catch
+// the eye. By no more than keeps a frame under SLOW.
+function speedUp() {
+  if (!paces.length) return;
+  const mid = paces.sort((a, b) => a - b)[paces.length >> 1];
+  if (paces.length > 4 && mid < QUICK) enough = Math.min(ENOUGH, enough * 2);
+  paces = []; late = 0;
+}
+// How long the view has to rest before something that draws all of the model: at least `ms`,
+// and longer where that takes long, as it stands in the way of the next move.
+const restFor = (ms) => Math.max(ms, Math.min(1500, 2 * allMs));
+
 // Rebuilt by setUp() and setProjection(): OrbitControls fixes its orbit axis from
 // camera.up, and its camera, when it is constructed.
 let controls = orbit();
@@ -723,7 +783,7 @@ function orbit() {
   // that takes the camera less than a thousandth of a unit, much for a small part in metres.
   made.update = (...args) => { redraw(true); return update.apply(made, args); };
   made.addEventListener('start', () => { held = true; });
-  made.addEventListener('end', () => { held = false; settle(); checkShade(); });
+  made.addEventListener('end', () => { held = false; settle(); checkShade(); checkSeen(); });
   held = false;
   return made;
 }
@@ -979,7 +1039,7 @@ function storedStop() {
 let hiNode = null, hiPlace = null, hiObjs = [], hiMeshes = [];
 
 function clearScene() {
-  shapes++; hideShade(0);
+  shapes++; hideShade(0); forgetSeen(); levelled = sent = false; allMs = 0; paces = [];
   clearHighlight(); endPress(); dropPicks(); lastPick = null; // first: they share buffers with what goes next
   for (const b of bodies) dropCuts(b);
   scene.remove(root);
@@ -998,6 +1058,7 @@ function clearScene() {
 // at 0, the view is lines alone and nothing is hidden, so the highlight is one
 // bright line.
 function showFaces() {
+  allMs = 0;
   const [opacity, hiOpacity] = OPACITY[opacityStop];
   const on = opacity > 0, clear = on && opacity < 1;
   M.face.opacity = clear ? opacity : 1;
@@ -1060,7 +1121,7 @@ function showBase() {
 // clear, on a canvas of its own over the picture. So it comes and goes by that canvas's
 // opacity alone, and the model is not drawn again for it. One pixel to a CSS pixel is
 // enough, as the shade is soft, and keeps it small.
-const SHADE_REST = 120;                 // ms at rest before it is worked out
+const SHADE_REST = 120;                 // ms at rest before it is worked out, if not longer (restFor)
 const SHADE_IN = 3, SHADE_OUT = 0.12; // seconds
 const SHADE_REACH = 0.02; // how far a surface shades another, of the view's height
 const SHADE_POWER = 0.6;  // how dark
@@ -1182,7 +1243,7 @@ function checkShade() {
   if (of !== shadeOf) { shadeOf = of; hideShade(); }
   if (shaded || shading || look() !== SOLID || !bodies.some((b) => b.n.tri) || !renderer.capabilities.isWebGL2) return;
   // Held, still coarse or about to be drawn by then: letting go, or the drawing, comes here again.
-  shading = setTimeout(() => { shading = 0; if (!held && !rough && !drawing) drawShade(); }, SHADE_REST);
+  shading = setTimeout(() => { shading = 0; if (!held && !rough && !drawing) drawShade(); }, restFor(SHADE_REST));
 }
 function drawShade() {
   const w = view.clientWidth, h = view.clientHeight, box = shownBox || modelBox;
@@ -1464,7 +1525,7 @@ function setHidden(rows, hide, only = false) {
   const lit = [hiNode, hiPlace];
   clearHighlight(); endLook(); dropPicks();
   for (const b of touched) cutBody(b);
-  if (touched.size) shapes++;
+  if (touched.size) { shapes++; forgetSeen(); allMs = 0; }
   shownBox = bodies.some((b) => b.cut) ? null : modelBox;
   document.getElementById('vm-fit').disabled = bodies.every((b) => !b.cuts.length && b.at.every((_, i) => b.cut?.[i]));
   eyeCounts = null;
@@ -1774,14 +1835,18 @@ function reach(dirs) {
 // coarser levels, each half as fine as the one before: a block's diagonal over N is the size
 // of a cell, and what lies within one cell becomes one. A block is a repeated part, or a run
 // of the faces or of the edges that stand once. While the view moves, each is drawn at each
-// of its places at the coarsest level whose cells stay within so many pixels of the screen,
-// and not at all out of sight.
+// of its places at a level that suits its size on screen and what it costs (pickLevels), and
+// not at all out of sight.
 const HEAVY = 5e6;       // triangles a frame, from which a model gets levels
 const HEAVY_BODY = 2e4;  // and those of one body at all its places
-const FINEST = 2048, COARSEST = 32;
+// The finest levels take most of the memory, and show the least: at 2048 the picture was the
+// same and ENT took 0.4 GB more, for which a phone closes the page.
+const FINEST = HANDHELD ? 512 : 1024, COARSEST = 8;
 const WORTH = 0.75;      // a level is kept if it has less than this of the one before
-const CELL_PX = [1, 1.5, 2, 3]; // CSS pixels: the first that leaves no more than ENOUGH
-const ENOUGH = 9e6;      // triangles a frame
+const MOST_PX = 3;       // CSS pixels: no cell is larger on screen
+const HIDDEN_PX = 15;    // nor of what is never in sight
+const WIDEST = 8;        // times these, where the graphics card is too slow for that
+const ENOUGH = 9e6;      // triangles a frame, or fewer on a slow card (`enough`)
 const BLOCK_COST = [1.5e4, 1e5]; // a run ends where its box would grow, or in any case
 
 // The triangles to draw of a body at one place, two to a segment.
@@ -1798,12 +1863,14 @@ function buildLevels() {
       while (performance.now() - from < 10) {
         if (!work.next().done) continue;
         lend.end();
+        levelled = true;
         redraw(true); // sends what this view needs to the graphics card before the first move
         return;
       }
     } catch (e) { // too little memory, say
       lend.end();
       console.warn('no coarse levels:', e);
+      levelled = mine.some((b) => b.blocks); // those made are used
       return;
     }
     setTimeout(go);
@@ -1823,9 +1890,12 @@ function* levels(lend) {
   }
   const most = Math.max(...bodies.map((b, k) => (heavy[k] ? b.n.vert : 0)));
   const scratch = ['first', 'point', 'xy', 'zn', 'number'].map((name) => lend(name, Uint32Array, most));
-  for (const [k, b] of bodies.entries()) {
-    if (!heavy[k]) continue;
-    const merge = merger(b, scratch, lend), wires = b.n.seg - b.n.wire, blocks = [];
+  // What stands once comes last: it takes longer than all the others, and those help as soon
+  // as they are there. The largest first, so that the arrays lent need not grow.
+  const order = [...bodies.keys()].filter((k) => heavy[k]).sort((a, b) => !a - !b || bodies[b].n.tri - bodies[a].n.tri);
+  for (const k of order) {
+    const b = bodies[k], blocks = [];
+    const merge = merger(b, scratch, lend), wires = b.n.seg - b.n.wire;
     // three.js sorts by its centre: with the body's own for all, see-through faces are drawn
     // in the same order as in the whole form, and blend the same.
     const ball = new THREE.Sphere();
@@ -1848,8 +1918,8 @@ function* levels(lend) {
           b.rough.add(o);
         }
         // What it costs as lines, see-through and solid.
-        list.push({ cell, base: { tris: [cost(0, segs), cost(tris, segs), cost(tris, segs)], objs, at, n: 0 },
-          lit: { tris: [cost(0, segs), cost(tris, 2 * segs), cost(tris, 2 * segs)], objs: null, at: null, n: 0 } });
+        list.push({ cell, base: { tris: [cost(0, segs), cost(tris, segs), cost(tris, segs)], objs, at, n: 0, places: [] },
+          lit: { tris: [cost(0, segs), cost(tris, 2 * segs), cost(tris, 2 * segs)], objs: null, at: null, n: 0, places: [] } });
       };
       const all = line.ends.length / 8 + wire;
       let last = cost(tri.length / 3, all);
@@ -1872,7 +1942,10 @@ function* levels(lend) {
           return [tri.length ? atPlaces(new THREE.Mesh(faceGeometry(...merge.corners(tri)), M.face), at) : null, lines];
         });
       }
-      blocks.push({ list, centre, radius, of, lit: null, cut: false });
+      // From where each place of it was seen; edges alone are not looked for.
+      // (Nor of more places than lookFrom can tell apart.)
+      const n = b.matrices.length / 16, seen = of?.[0] === 'segs' || n > 65536 ? null : new Uint32Array(n);
+      blocks.push({ list, centre, radius, of, seen, lit: null, cut: false });
     };
     const none = { ends: new Float32Array(0), runs: [] };
     if (k) {
@@ -1950,7 +2023,9 @@ function lender() {
 // all zeros between calls. What it returns is lent, see `lender`; the corners are not.
 function merger({ pos, nor }, [first, point, xy, zn, number], lend) {
   const n = pos.length / 3;
-  const facing = (x) => (x > 42 ? 2 : x < -42 ? 0 : 1);
+  // In 32 steps to an axis, some 4 degrees: any coarser, and flat faces that meet at a slight
+  // angle share a normal, so they change colour once the view rests.
+  const facing = (x) => (x + 127) >> 3;
   const merge = (tri, lo, cell) => {
     const size = 2 ** Math.ceil(Math.log2(Math.max(16, Math.min(n, tri.length) * 1.5)));
     const table = lend('table', Uint32Array, size).fill(0), points = lend('points', Uint32Array, size).fill(0);
@@ -1963,7 +2038,7 @@ function merger({ pos, nor }, [first, point, xy, zn, number], lend) {
       const p = v * 3, q = v * 4;
       const a = xy[v] = Math.floor((pos[p] - lo[0]) / cell) + Math.floor((pos[p + 1] - lo[1]) / cell) * 8192;
       const z = Math.floor((pos[p + 2] - lo[2]) / cell);
-      const b = zn[v] = z + (facing(nor[q]) + 3 * facing(nor[q + 1]) + 9 * facing(nor[q + 2])) * 8192;
+      const b = zn[v] = z + (facing(nor[q]) + 32 * facing(nor[q + 1]) + 1024 * facing(nor[q + 2])) * 8192;
       for (let s = hashOf(a, b); ; s++) {
         const w = table[s &= size - 1];
         if (!w) { table[s] = first[v] = v + 1; break; }
@@ -2077,21 +2152,20 @@ function mergeLines({ ends, runs }, lo, cell, lend) {
   return { ends: out.subarray(0, at * 8), runs: kept };
 }
 
-// Give every place of every block the level it needs for cells of `px` CSS pixels at most.
-// Returns how many triangles that takes.
+// Give every place of every block its level. What a finer one costs in triangles is weighed
+// against what a coarser one would show: the size of its cells on screen, which counts for
+// more in a large block. So simple parts stay as they are and the heavy ones give way, no
+// more than `enough` asks for. With all at one size of cell, surfaces and lines that lie close
+// together came out through one another, and jumped back once the view rested. What is not
+// in sight counts for little, and what never is for nothing (see below).
+// `few`: each as coarse as it may be, and none lit.
 const FRUSTUM = new THREE.Frustum(), BALL = new THREE.Sphere(), PLACE = new THREE.Matrix4();
-function pickLevels(px) {
-  let tris = 0;
-  const kind = look();
-  const put = (form, matrices, o) => {
-    for (let c = 0; c < 16; c++) form.at.array[form.n * 16 + c] = matrices[o + c];
-    form.n++;
-    tris += form.tris[kind];
-  };
+function pickLevels(few = false) {
+  const kind = look(), all = [], inSight = few ? null : sightNow();
   // CSS pixels to a unit of length: at a distance of 1, or in the orthographic view at any.
-  const scale = view.clientHeight / 2 * (camera === ortho ? ortho.zoom / ortho.top : 1 / Math.tan(persp.fov * Math.PI / 360));
+  const scale = view.clientHeight / 2 * (camera.isOrthographicCamera ? camera.zoom / camera.top : 1 / Math.tan(persp.fov * Math.PI / 360));
   for (const { blocks, matrices, cut: cuts } of bodies) {
-    for (const { list, centre, radius, lit, of, cut } of blocks || []) {
+    for (const { list, centre, radius, lit, of, cut, seen } of blocks || []) {
       for (const l of list) l.base.n = l.lit.n = 0;
       for (let o = 0; o < matrices.length; o += 16) {
         if (of ? cut : cuts?.[o / 16]) continue;
@@ -2100,25 +2174,55 @@ function pickLevels(px) {
         BALL.center.fromArray(centre).applyMatrix4(PLACE);
         BALL.radius = radius * grown;
         if (!FRUSTUM.intersectsSphere(BALL)) continue;
-        const near = camera === ortho ? 1 : Math.max(camera.near, BALL.center.distanceTo(camera.position) - BALL.radius);
-        const most = px * near / (scale * grown);
-        let i = list.length - 1;
-        while (list[i].cell > most) i--;
-        const form = lit?.[o / 16] ? list[i].lit : list[i].base;
-        form.at ||= new THREE.InstancedBufferAttribute(new Float32Array(matrices.length), 16).setUsage(THREE.DynamicDrawUsage);
-        put(form, matrices, o);
+        const near = camera.isOrthographicCamera ? 1 : Math.max(camera.near, BALL.center.distanceTo(camera.position) - BALL.radius);
+        const px = scale * grown / near, weight = inSight && seen ? inSight(seen[o / 16]) : 1;
+        all.push({ list, form: !few && lit?.[o / 16] ? 'lit' : 'base', matrices, o, level: 0,
+          most: (weight ? MOST_PX : HIDDEN_PX) / px, shows: weight * px * Math.min(2000, radius * px) ** 1.5 });
       }
     }
   }
-  return tris;
+  // With a pixel shown worth so many triangles, and cells up to so many times as large as
+  // they should be: how many that takes in all.
+  let wide = 1;
+  const choose = (worth) => {
+    let tris = 0;
+    for (const s of all) {
+      let least = Infinity, cost = 0;
+      for (let i = 0; i < s.list.length && s.list[i].cell <= s.most * wide; i++) {
+        const l = s.list[i], n = l[s.form].tris[kind], sum = n + worth * l.cell * s.shows;
+        if (sum < least) { least = sum; cost = n; s.level = i; }
+      }
+      tris += cost;
+    }
+    return tris;
+  };
+  // Until it is known what is in sight, all counts alike: for these few seconds a card with
+  // time to spare gets more to draw.
+  const most = Math.min(ENOUGH, enough) * (levelled && !inSight && kind === SOLID && enough >= ENOUGH ? 2 : 1);
+  let low = -10, high = 14; // powers of two: hardly anything, and all but everything as it is
+  if (few) choose(0);
+  else if (choose(2 ** high) > most) {
+    while (most < ENOUGH && choose(2 ** low) > most && wide < WIDEST) wide *= 2;
+    for (let k = 0; k < 8; k++) {
+      const mid = (low + high) / 2;
+      if (choose(2 ** mid) > most) high = mid; else low = mid;
+    }
+    choose(2 ** low);
+  }
+  for (const { list, level, form: k, matrices, o } of all) {
+    const form = list[level][k];
+    form.at ||= new THREE.InstancedBufferAttribute(new Float32Array(matrices.length), 16).setUsage(THREE.DynamicDrawUsage);
+    for (let c = 0; c < 16; c++) form.at.array[form.n * 16 + c] = matrices[o + c];
+    form.places[form.n++] = o / 16;
+  }
 }
 // Put the blocks in the bodies' place for one drawing. Returns whether there are any.
-function showCoarse() {
+function showCoarse(few = false) {
   if (!bodies.some((b) => b.blocks)) return false;
   camera.updateMatrixWorld();
   FRUSTUM.setFromProjectionMatrix(PLACE.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
   for (const b of bodies) if (b.blocks) lightBlocks(b);
-  for (const px of CELL_PX) if (pickLevels(px) <= ENOUGH) break;
+  pickLevels(few);
   for (const b of bodies) {
     if (!b.blocks) continue;
     b.whole.visible = false;
@@ -2193,6 +2297,138 @@ function leftOf(b) {
   }
   const put = (o, k) => { o.renderOrder = ORDER[k]; b.rough.add(o); return o; };
   b.left = [...joined(left.faces).map((r) => put(facesOf(b, r, M.face), 'face')), ...joined(left.segs).map((r) => put(segsOf(b, r, M.edges), 'edges'))];
+}
+
+// ---- what is in sight ----
+// Most of a large assembly is inside it: of ENT's 100 million triangles some 10 belong to
+// parts that show. So that the coarse form can spend its triangles on those, each block of
+// faces is looked for: from all round, once, and in the view as it stands when it rests. What was missed is drawn all the same, only coarser.
+const ROUND_ABOUT = [-1, 0, 1].flatMap((x) => [-1, 0, 1].flatMap((y) => [-1, 0, 1].map((z) => new THREE.Vector3(x, y, z))))
+  .filter((v) => v.lengthSq()).map((v) => v.normalize()); // 26, a bit each in `seen`
+const IN_VIEW = 1 << 26, ONCE = 1 << 27; // the view it last rested in, and any before
+const NEARBY = Math.cos(40 * Math.PI / 180);
+const LOOK_SIZE = 1000; // pixels to a side
+const LOOK_REST = 50;   // ms at rest before a look, and between two, if not longer
+const LOOK_LONG = 30;   // ms: a look that takes longer waits until the view rests
+const lookMaterial = new THREE.ShaderMaterial({
+  glslVersion: THREE.GLSL3, side: THREE.DoubleSide, forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: 3, polygonOffsetUnits: 3,
+  uniforms: { which: { value: 0 } },
+  // No `flat` value, see takeFirst: all corners have the same.
+  vertexShader: `out highp float place;
+    void main() {
+      vec4 at = vec4( position, 1.0 );
+      place = 0.0;
+      #ifdef USE_INSTANCING
+        at = instanceMatrix * at;
+        place = float( gl_InstanceID );
+      #endif
+      gl_Position = projectionMatrix * modelViewMatrix * at;
+    }`,
+  // Both numbers in two bytes each.
+  fragmentShader: `uniform highp uint which;
+    in highp float place;
+    out highp vec4 told;
+    void main() {
+      uint p = uint( place + 0.5 );
+      told = vec4( uvec4( which & 255u, which >> 8, p & 255u, p >> 8 ) ) / 255.0;
+    }`,
+});
+const lookTarget = new THREE.WebGLRenderTarget(LOOK_SIZE, LOOK_SIZE, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+let levelled = false, looked = 0;    // are there levels, and from how many sides it was looked at
+let seenFrom = '', seenWay = null;   // the view last looked at, and its direction
+let seenTimer = 0, roundTimer = 0;   // for the look at the view, and for those from all round
+let lookPixels = null, lookMs = 0;   // and the ms a look takes
+function forgetSeen() {
+  clearTimeout(seenTimer); clearTimeout(roundTimer); roundTimer = 0;
+  looked = 0; seenFrom = '';
+  for (const { blocks } of bodies) for (const { seen } of blocks || []) seen?.fill(0);
+}
+// Returns what a block counts for that was seen from `bits`, or null if that is not known or
+// all shows through.
+function sightNow() {
+  if (looked < ROUND_ABOUT.length || look() !== SOLID) return null;
+  const way = camera.getWorldDirection(new THREE.Vector3()).negate();
+  const near = ROUND_ABOUT.reduce((bits, v, i) => (v.dot(way) > NEARBY ? bits | 1 << i : bits), 0);
+  const view = seenFrom && seenWay.dot(way) > NEARBY ? IN_VIEW : 0;
+  return (bits) => (!bits ? 0 : bits & view ? 1 : bits & near ? (view ? 0.1 : 1) : 0.01);
+}
+const canLook = () => levelled && look() === SOLID && bodies.some((b) => b.blocks) && !renderer.getContext().isContextLost();
+// After each drawing and when the view is let go, as checkShade: looks at the view once it rests.
+function checkSeen() {
+  lookRound();
+  clearTimeout(seenTimer);
+  if (held || rough || !canLook()) return;
+  const from = [camera.id, view.clientWidth, view.clientHeight, ...camera.matrixWorld.elements, ...camera.projectionMatrix.elements].join();
+  if (from === seenFrom) return;
+  seenTimer = setTimeout(() => {
+    if (held || rough || drawing || !canLook()) return;
+    for (const { blocks } of bodies) for (const { seen } of blocks || []) seen?.forEach((bits, i) => { seen[i] = bits & ~IN_VIEW; });
+    lookFrom(camera, IN_VIEW | ONCE);
+    seenFrom = from; seenWay = camera.getWorldDirection(new THREE.Vector3()).negate();
+  }, restFor(LOOK_REST));
+}
+// From all round, one look at a time. Who turns the view as soon as the model shows, and
+// hardly rests, needs these the most: so they go on while it moves, a frame lost now and
+// then, unless the card is slow.
+function lookRound() {
+  if (roundTimer || looked === ROUND_ABOUT.length || !canLook()) return;
+  roundTimer = setTimeout(() => {
+    roundTimer = 0;
+    // The first look also makes the shader. A drawing once the view rests comes here again.
+    const slow = allMs > 2 * SLOW || enough < ENOUGH || (looked > 1 && lookMs > LOOK_LONG);
+    if (!canLook() || ((held || rough) && slow)) return;
+    const { center, radius } = (shownBox || modelBox).getBoundingSphere(new THREE.Sphere()), way = ROUND_ABOUT[looked];
+    const eye = new THREE.OrthographicCamera(-radius, radius, radius, -radius, radius * 0.5, radius * 3.5);
+    if (Math.abs(way.y) > 0.9) eye.up.set(1, 0, 0);
+    eye.position.copy(center).addScaledVector(way, radius * 2);
+    eye.lookAt(center);
+    const began = performance.now();
+    lookFrom(eye, 1 << looked);
+    const ms = performance.now() - began;
+    lookMs = looked > 1 ? Math.min(lookMs, ms) : ms;
+    looked++;
+    lookRound();
+  }, Math.max(LOOK_REST, 3 * lookMs));
+}
+function lookFrom(eye, bits) {
+  const was = camera, others = [], faces = [], blocks = [null];
+  lookPixels ||= new Uint8Array(LOOK_SIZE * LOOK_SIZE * 4);
+  eye.updateMatrixWorld();
+  try {
+    camera = eye;
+    showCoarse(true);
+    const which = new Map();
+    for (const b of bodies) for (const block of b.blocks || []) for (const { base } of block.list) {
+      if (block.seen && base.n) for (const o of base.objs) if (o.material === M.face) which.set(o, blocks.push({ block, base }) - 1);
+    }
+    scene.traverseVisible((o) => {
+      if (!o.material) return;
+      (o.material === M.face || o.material === M.hiOnly ? faces : others).push(o);
+    });
+    for (const o of faces) {
+      const n = which.get(o) || 0; // two bytes hold no more than 65535
+      o.onBeforeRender = () => { lookMaterial.uniforms.which.value = n < 65536 ? n : 0; lookMaterial.uniformsNeedUpdate = true; };
+    }
+    for (const o of others) o.visible = false;
+    scene.overrideMaterial = lookMaterial;
+    renderer.setRenderTarget(lookTarget);
+    renderer.render(scene, eye);
+    renderer.readRenderTargetPixels(lookTarget, 0, 0, LOOK_SIZE, LOOK_SIZE, lookPixels);
+  } finally {
+    renderer.setRenderTarget(null);
+    scene.overrideMaterial = null;
+    for (const o of others) o.visible = true;
+    for (const o of faces) delete o.onBeforeRender;
+    camera = was;
+    showWhole();
+  }
+  let last = 0;
+  for (const told of new Uint32Array(lookPixels.buffer)) {
+    if (told === last) continue;
+    last = told;
+    const hit = blocks[told & 65535];
+    if (hit) hit.block.seen[hit.base.places[told >>> 16]] |= bits;
+  }
 }
 
 // ---- up axis ----
