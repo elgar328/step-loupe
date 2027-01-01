@@ -672,6 +672,7 @@ const takesFirst = takeFirst();
 renderer.setPixelRatio(devicePixelRatio);
 view.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
+scene.matrixAutoUpdate = false; // else all in it is worked out anew, see newRoot
 // One camera per projection; the orthographic one keeps its half-height in `top`.
 const persp = new THREE.PerspectiveCamera(50, 1, 0.001, 1e7);
 const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.001, 1e7);
@@ -711,7 +712,7 @@ function redraw(moving = false) {
     if (camera === persp && lastFit !== modelBox) { setPlanes(); persp.updateProjectionMatrix(); }
     camera.updateMatrixWorld();
     const state = coarse ? FINDING : canLook() ? sightState() ?? FINDING : GIVEN_UP;
-    rough = state === FINDING && showCoarse();
+    rough = state === FINDING && !!showCoarse();
     const some = state === KNOWN && showSight();
     drawing = coarse = false;
     light.position.copy(LIGHT_FROM).applyQuaternion(camera.quaternion);
@@ -794,8 +795,15 @@ function orbit() {
   held = false;
   return made;
 }
-let root = new THREE.Group();
-scene.add(root);
+let root = newRoot();
+// What holds the model. Nothing in it is moved: to work out where each object stands before
+// every drawing took a fifth of the script of a large model's frame.
+function newRoot() {
+  const made = new THREE.Group();
+  made.matrixWorldAutoUpdate = false;
+  scene.add(made);
+  return made;
+}
 // The light comes from over the viewer's left shoulder wherever the view turns, so
 // a face seen is a face lit, and faces at one angle to the view still differ.
 const light = new THREE.DirectionalLight(0xffffff, 2.4);
@@ -1051,7 +1059,7 @@ function clearScene() {
   for (const b of bodies) dropCuts(b);
   scene.remove(root);
   root.traverse(dispose);
-  root = new THREE.Group(); scene.add(root);
+  root = newRoot();
   ranges.clear(); places.clear();
   HOME = { body: 0, at: 0, hidden: new Set() }; eyes = [];
   bodies = [];
@@ -1757,8 +1765,8 @@ function* levels(lend) {
           b.rough.add(o);
         }
         // What it costs as lines, see-through and solid.
-        list.push({ cell, base: { tris: [cost(0, segs), cost(tris, segs), cost(tris, segs)], objs, at, n: 0, places: [] },
-          lit: { tris: [cost(0, segs), cost(tris, 2 * segs), cost(tris, 2 * segs)], objs: null, at: null, n: 0, places: [] } });
+        list.push({ cell, base: { tris: [cost(0, segs), cost(tris, segs), cost(tris, segs)], objs, at },
+          lit: { tris: [cost(0, segs), cost(tris, 2 * segs), cost(tris, 2 * segs)], objs: null, at: null } });
       };
       const all = line.ends.length / 8 + wire;
       let last = cost(tri.length / 3, all);
@@ -1784,7 +1792,9 @@ function* levels(lend) {
       // From where each place of it was seen; edges alone are not looked for.
       // (Nor of more places than a look can tell apart.)
       const n = b.matrices.length / 16, seen = of?.[0] === 'segs' || n > 65536 ? null : new Uint32Array(n);
-      blocks.push({ list, centre, radius, of, seen, now: null, lit: null, cut: false });
+      const made = { body: b, list, centre, radius, of, seen, now: null, lit: null, cut: false };
+      made.spots = spotsOf(made, b);
+      blocks.push(made);
     };
     const none = { ends: new Float32Array(0), runs: [] };
     if (k) {
@@ -1997,36 +2007,44 @@ function mergeLines({ ends, runs }, lo, cell, lend) {
 // more than `enough` asks for. With all at one size of cell, surfaces and lines that lie close
 // together came out through one another, and jumped back once the view rested. What is not
 // in sight counts for little, and what never is for nothing (see below).
-// `few`: each as coarse as it may be, and none lit.
-const FRUSTUM = new THREE.Frustum(), BALL = new THREE.Sphere(), PLACE = new THREE.Matrix4();
+// `few`: each as coarse as it may be, and none lit. Returns what is to be drawn: for each form of
+// a level in use its block, the number of the level, and the places.
+const FRUSTUM = new THREE.Frustum(), PLACE = new THREE.Matrix4();
 function setFrustum() {
   camera.updateMatrixWorld();
   FRUSTUM.setFromProjectionMatrix(PLACE.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
 }
-// Make BALL go round a block at the place matrices[o...]. Returns how many times as large the
-// block is there, or 0 if it is out of the view.
-function ballOf(centre, radius, matrices, o) {
-  PLACE.fromArray(matrices, o);
-  const grown = PLACE.getMaxScaleOnAxis();
-  BALL.center.fromArray(centre).applyMatrix4(PLACE);
-  BALL.radius = radius * grown;
-  return FRUSTUM.intersectsSphere(BALL) ? grown : 0;
+// A block at each of its places, as they never change: the ball round it there, how many
+// times as large it is, and what pickLevels last chose for it.
+function spotsOf(block, { matrices }) {
+  return Array.from({ length: matrices.length / 16 }, (_, place) => {
+    PLACE.fromArray(matrices, place * 16);
+    const grown = PLACE.getMaxScaleOnAxis(), center = new THREE.Vector3(...block.centre).applyMatrix4(PLACE);
+    return { block, place, center, radius: block.radius * grown, grown, form: 'base', level: 0, most: 0, shows: 0 };
+  });
 }
+// Those of them in the view that are not hidden. (To three.js each is a sphere.)
+function spotsInView({ cut: cuts }, { spots, of, cut }) {
+  return of && cut ? [] : spots.filter((s) => s.grown && !(!of && cuts?.[s.place]) && FRUSTUM.intersectsSphere(s));
+}
+const WORTHS = 256; // steps in what a pixel shown may be worth
+// Those of the last drawing: with cells as large as they should be, and with larger ones.
+let lastWorth = WORTHS, lastWide = 0;
 function pickLevels(few = false) {
   const kind = look(), all = [], inSight = few ? null : sightNow();
   // CSS pixels to a unit of length: at a distance of 1, or in the orthographic view at any.
   const scale = view.clientHeight / 2 * (camera.isOrthographicCamera ? camera.zoom / camera.top : 1 / Math.tan(persp.fov * Math.PI / 360));
-  for (const { blocks, matrices, cut: cuts } of bodies) {
-    for (const { list, centre, radius, lit, of, cut, seen } of blocks || []) {
-      for (const l of list) l.base.n = l.lit.n = 0;
-      for (let o = 0; o < matrices.length; o += 16) {
-        if (of ? cut : cuts?.[o / 16]) continue;
-        const grown = ballOf(centre, radius, matrices, o);
-        if (!grown) continue;
-        const near = camera.isOrthographicCamera ? 1 : Math.max(camera.near, BALL.center.distanceTo(camera.position) - BALL.radius);
-        const px = scale * grown / near, weight = inSight && seen ? inSight(seen[o / 16]) : 1;
-        all.push({ list, form: !few && lit?.[o / 16] ? 'lit' : 'base', matrices, o, level: 0,
-          most: (weight ? MOST_PX : HIDDEN_PX) / px, shows: weight * px * Math.min(2000, radius * px) ** 1.5 });
+  for (const b of bodies) {
+    for (const block of b.blocks || []) {
+      const { lit, seen } = block;
+      for (const s of spotsInView(b, block)) {
+        const near = camera.isOrthographicCamera ? 1 : Math.max(camera.near, camera.position.distanceTo(s.center) - s.radius);
+        const px = scale * s.grown / near, weight = inSight && seen ? inSight(seen[s.place]) : 1;
+        s.form = !few && lit?.[s.place] ? 'lit' : 'base';
+        s.level = 0;
+        s.most = (weight ? MOST_PX : HIDDEN_PX) / px;
+        s.shows = weight * px * Math.min(2000, block.radius * px) ** 1.5;
+        all.push(s);
       }
     }
   }
@@ -2036,9 +2054,10 @@ function pickLevels(few = false) {
   const choose = (worth) => {
     let tris = 0;
     for (const s of all) {
+      const { block: { list }, form, shows } = s, most = s.most * wide;
       let least = Infinity, cost = 0;
-      for (let i = 0; i < s.list.length && s.list[i].cell <= s.most * wide; i++) {
-        const l = s.list[i], n = l[s.form].tris[kind], sum = n + worth * l.cell * s.shows;
+      for (let i = 0; i < list.length && list[i].cell <= most; i++) {
+        const l = list[i], n = l[form].tris[kind], sum = n + worth * l.cell * shows;
         if (sum < least) { least = sum; cost = n; s.level = i; }
       }
       tris += cost;
@@ -2048,51 +2067,62 @@ function pickLevels(few = false) {
   // Until it is known what is in sight, all counts alike: for these few seconds a card with
   // time to spare gets more to draw.
   const most = Math.min(ENOUGH, enough) * (levelled && !inSight && kind === SOLID && enough >= ENOUGH ? 2 : 1);
-  let low = -10, high = 14; // powers of two: hardly anything, and all but everything as it is
-  if (few) choose(0);
-  else if (choose(2 ** high) > most) {
-    while (most < ENOUGH && choose(2 ** low) > most && wide < WIDEST) wide *= 2;
-    for (let k = 0; k < 8; k++) {
-      const mid = (low + high) / 2;
-      if (choose(2 ** mid) > most) high = mid; else low = mid;
+  // In steps of a tenth of a power of two, from hardly anything to all but everything as it is.
+  const over = (k) => choose(2 ** (k * 24 / WORTHS - 10)) > most;
+  // Chooses by the last step below `top` that is not over, or the first. It is sought from that
+  // of the last drawing, as it is the same one or close to it.
+  const search = (last, top) => {
+    let low = 0, high = top, k = Math.min(last + 1, top - 1), by = 1, done = -1;
+    while (high - low > 1) {
+      done = k;
+      if (over(k)) { high = k; k = Math.max(k - by, low + 1); } else { low = k; k = Math.min(k + by, high - 1); }
+      if (high < top && low) k = low + high >> 1; else by *= 2;
     }
-    choose(2 ** low);
+    if (done !== low) over(low);
+    return low;
+  };
+  if (few) choose(0);
+  else {
+    lastWorth = search(lastWorth, WORTHS + 1);
+    if (!lastWorth && most < ENOUGH) {
+      while (wide < WIDEST && over(0)) wide *= 2;
+      if (wide > 1) lastWide = search(lastWide, WORTHS);
+    }
   }
-  for (const { list, level, form: k, matrices, o } of all) {
-    const form = list[level][k];
-    form.at ||= new THREE.InstancedBufferAttribute(new Float32Array(matrices.length), 16).setUsage(THREE.DynamicDrawUsage);
-    for (let c = 0; c < 16; c++) form.at.array[form.n * 16 + c] = matrices[o + c];
-    form.places[form.n++] = o / 16;
+  const used = new Map();
+  for (const s of all) {
+    const form = s.block.list[s.level][s.form], had = used.get(form);
+    if (had) had.places.push(s.place); else used.set(form, { block: s.block, level: s.level, places: [s.place] });
   }
+  return used;
 }
-// Put the blocks in the bodies' place for one drawing. Returns whether there are any.
+// Put the blocks in the bodies' place for one drawing. Returns what pickLevels does, or null
+// if there are none.
 function showCoarse(few = false) {
-  if (!bodies.some((b) => b.blocks)) return false;
+  if (!bodies.some((b) => b.blocks)) return null;
   setFrustum();
   for (const b of bodies) if (b.blocks) lightBlocks(b);
-  pickLevels(few);
+  const used = pickLevels(few);
   for (const b of bodies) {
     if (!b.blocks) continue;
     b.whole.visible = false;
     b.rough.visible = true;
-    for (const { list } of b.blocks) {
-      for (const [i, l] of list.entries()) {
-        if (l.lit.n && !l.lit.objs) {
-          l.lit.objs = l.base.objs.flatMap((o) => litCopies(o, o.material === M.face ? ['hiOnly'] : ['edges', 'hiLine'], l.lit.at, b.rough));
-          // What hides behind faces may be coarser still.
-          const back = list[Math.min(i + 2, list.length - 1)].base.objs.filter((o) => o.material !== M.face);
-          l.lit.objs.push(...back.flatMap((o) => litCopies(o, ['hiBack'], l.lit.at, b.rough)));
-        }
-        for (const { objs, at, n } of [l.base, l.lit]) {
-          if (!objs) continue;
-          sendPlaces(objs, at, n);
-          for (const obj of objs) obj.visible = n > 0 && shows(obj);
-        }
-      }
-    }
+    for (const o of b.rough.children) o.visible = false;
     for (const o of [...(b.left || []), ...(b.partly || [])]) o.visible = shows(o);
   }
-  return true;
+  for (const [form, { block: { body: b, list }, level: i, places }] of used) {
+    const { base, lit } = list[i];
+    if (form === lit && !lit.objs) {
+      lit.at = new THREE.InstancedBufferAttribute(new Float32Array(b.matrices.length), 16).setUsage(THREE.DynamicDrawUsage);
+      lit.objs = base.objs.flatMap((o) => litCopies(o, o.material === M.face ? ['hiOnly'] : ['edges', 'hiLine'], lit.at, b.rough));
+      // What hides behind faces may be coarser still.
+      const back = list[Math.min(i + 2, list.length - 1)].base.objs.filter((o) => o.material !== M.face);
+      lit.objs.push(...back.flatMap((o) => litCopies(o, ['hiBack'], lit.at, b.rough)));
+    }
+    standAt(form.objs, form.at, b.matrices, places);
+    for (const o of form.objs) o.visible = shows(o);
+  }
+  return used;
 }
 // Put what shows of the blocks in the bodies' place for one drawing, each as it is. A body of
 // which something is lit stays whole. Returns whether any does not.
@@ -2113,18 +2143,19 @@ function showSight() {
   }
   return some;
 }
-// Show `objs`, which stand where `at` says, at these places of their body.
+// Show `objs`, which stand where `at` says, at these places of their body. What it says is
+// written and sent only if that changed: from one frame of a turn to the next most stay.
+// `places` is kept to tell, so it has to be a new list each time.
 function standAt(objs, at, matrices, places) {
-  places.forEach((p, k) => at.array.set(matrices.subarray(p * 16, p * 16 + 16), k * 16));
-  sendPlaces(objs, at, places.length);
-  for (const o of objs) o.visible = true;
-}
-// Draw `objs` at the first `n` places in `at`, which have changed.
-function sendPlaces(objs, at, n) {
-  at.clearUpdateRanges();
-  at.addUpdateRange(0, n * 16);
-  at.needsUpdate = true;
-  for (const obj of objs) if (obj.isInstancedMesh) obj.count = n;
+  const were = at.places || [];
+  if (were.length !== places.length || places.some((p, k) => p !== were[k])) {
+    places.forEach((p, k) => at.array.set(matrices.subarray(p * 16, p * 16 + 16), k * 16));
+    at.places = places;
+    at.clearUpdateRanges();
+    at.addUpdateRange(0, places.length * 16);
+    at.needsUpdate = true;
+  }
+  for (const o of objs) { o.visible = true; if (o.isInstancedMesh) o.count = places.length; }
 }
 function showWhole() {
   for (const b of bodies) { b.whole.visible = true; b.rough.visible = false; }
@@ -2300,11 +2331,8 @@ function sweepJobs() {
   const most = Math.min(ENOUGH, enough), jobs = [[], []];
   setFrustum();
   const toScreen = PLACE.clone();
-  for (const { blocks, matrices, cut: cuts } of bodies) for (const block of blocks || []) {
-    const { list: [{ base }], centre, radius, of, cut } = block, all = [];
-    for (let i = 0; i < matrices.length / 16; i++) {
-      if (!(of ? cut : cuts?.[i]) && ballOf(centre, radius, matrices, i * 16)) all.push(i);
-    }
+  for (const b of bodies) for (const block of b.blocks || []) {
+    const { list: [{ base }] } = block, { matrices } = b, all = spotsInView(b, block).map((s) => s.place);
     if (!all.length) continue;
     for (const obj of base.objs) {
       const line = obj.material !== M.face, tris = line ? base.tris[LINES] : base.tris[SOLID] - base.tris[LINES];
@@ -2369,11 +2397,9 @@ function lookFrom(eye, bit) {
   eye.updateMatrixWorld();
   try {
     camera = eye;
-    showCoarse(true);
-    for (const b of bodies) for (const { list, seen } of b.blocks || []) for (const { base } of list) {
-      if (!seen || !base.n || blocks.length > MOST_TOLD) continue;
-      // The next drawing puts other places in `base`.
-      for (const o of base.objs) if (o.material === M.face) which.set(o, blocks.push({ seen, places: base.places.slice(0, base.n) }) - 1);
+    for (const [{ objs }, { block: { seen }, places }] of showCoarse(true)) {
+      if (!seen || blocks.length > MOST_TOLD) continue;
+      for (const o of objs) if (o.material === M.face) which.set(o, blocks.push({ seen, places }) - 1);
     }
     drawNumbers(eye, roundTarget, which, true);
   } finally {
