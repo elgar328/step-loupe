@@ -1220,11 +1220,13 @@ const KIND = { line: 0, fallback: 1, point: 2, mesh: 3, face: 4, body: 5, place:
 // each item is four numbers in `rows` (node id, kind, its floats in `d`, its indices
 // in `tri`). Calls fn(id, kind, d, tri, body) for each item, with views of its values
 // and the number of the repeated part it belongs to, or 0. The helper's runs, `more`, have
-// a face for each item that says it is away, or say so themselves where there is none.
-function eachGeom({ geom, more }, fn) {
+// a face for each item that says it is away, or say so themselves where there is none. With
+// `last`, the runs are given back one by one as they are done with.
+function eachGeom({ geom, more }, fn, last = false) {
   let body = 0;
-  const away = more && nextItem(more.geom);
-  for (const [rows, d, tri] of geom) {
+  const away = more && nextItem(more.geom, last);
+  for (const run of geom) {
+    const [rows, d, tri] = run;
     let at = 0, ti = 0;
     for (let r = 0; r < rows.length; r += 4) {
       const nd = rows[r + 2], nt = rows[r + 3];
@@ -1236,13 +1238,24 @@ function eachGeom({ geom, more }, fn) {
       } else fn(rows[r], rows[r + 1], d.subarray(at, at + nd), tri.subarray(ti, ti + nt), body);
       at += nd; ti += nt;
     }
+    if (last) release(run);
   }
+  if (last) more?.geom.forEach(release);
 }
 
-function nextItem(geom) {
+// Give the memory of arrays back at once. Left to the browser, hundreds of MB may lie about
+// for as long as the page is open. An older browser has no `transfer` and does just that.
+function release(arrays) {
+  for (const { buffer } of arrays) if (buffer.detached === false) buffer.transfer(0);
+}
+
+function nextItem(geom, last) {
   let run = 0, r = 0, at = 0, ti = 0;
   return () => {
-    if (r === geom[run]?.[0].length) { run++; r = at = ti = 0; }
+    if (r === geom[run]?.[0].length) {
+      if (last) release(geom[run]);
+      run++; r = at = ti = 0;
+    }
     if (run === geom.length) throw new Error('a face is missing');
     const [rows, d, tri] = geom[run];
     const item = [rows[r], rows[r + 1], d.subarray(at, at += rows[r + 2]), tri.subarray(ti, ti += rows[r + 3])];
@@ -1603,16 +1616,16 @@ function buildObjects(read, wire, tints) {
     } else if (kind === KIND.mesh) {
       // Meshes stay one object each: they are see-through, and three.js sorts
       // see-through objects far to near, which a merged mesh would lose.
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(d, 3));
-      b.points.push({ d, step: 3 });
-      if (tri.length) geo.setIndex(new THREE.BufferAttribute(tri, 1));
+      const geo = new THREE.BufferGeometry(), pos = d.slice();
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      b.points.push({ d: pos, step: 3 });
+      if (tri.length) geo.setIndex(new THREE.BufferAttribute(tri.slice(), 1));
       geo.computeVertexNormals();
       const obj = new THREE.Mesh(geo, M.mesh);
       root.add(obj);
       ranges.set(id, { type: 'mesh', body: k, obj });
     }
-  });
+  }, true);
   bodies.forEach((b, k) => {
     const add = (obj, order, to = root) => {
       obj.renderOrder = order;
@@ -1767,17 +1780,19 @@ const cost = (tris, segs) => tris + 2 * segs;
 // Goes on once the model is on screen, a little at a time, and stops when `bodies` are no
 // longer those shown. A model without its levels, or some of them, is drawn whole.
 function buildLevels() {
-  const mine = bodies, work = levels();
+  const mine = bodies, lend = lender(), work = levels(lend);
   const go = () => {
-    if (bodies !== mine) return;
+    if (bodies !== mine) return lend.end();
     const from = performance.now();
     try {
       while (performance.now() - from < 10) {
         if (!work.next().done) continue;
+        lend.end();
         redraw(true); // sends what this view needs to the graphics card before the first move
         return;
       }
     } catch (e) { // too little memory, say
+      lend.end();
       console.warn('no coarse levels:', e);
       return;
     }
@@ -1785,7 +1800,7 @@ function buildLevels() {
   };
   setTimeout(go);
 }
-function* levels() {
+function* levels(lend) {
   const placed = (b) => cost(b.n.tri, b.n.seg) * b.matrices.length / 16;
   if (!renderer.capabilities.isWebGL2 || bodies.reduce((sum, b) => sum + placed(b), 0) < HEAVY) return;
   const heavy = bodies.map((b) => placed(b) >= HEAVY_BODY);
@@ -1797,7 +1812,7 @@ function* levels() {
     else if (type === 'face' && !body) faces.push([start, count]);
   }
   const most = Math.max(...bodies.map((b, k) => (heavy[k] ? b.n.vert : 0)));
-  const scratch = Array.from({ length: 5 }, () => new Uint32Array(most)), lend = lender();
+  const scratch = ['first', 'point', 'xy', 'zn', 'number'].map((name) => lend(name, Uint32Array, most));
   for (const [k, b] of bodies.entries()) {
     if (!heavy[k]) continue;
     const merge = merger(b, scratch, lend), wires = b.n.seg - b.n.wire, blocks = [];
@@ -1899,14 +1914,20 @@ function blocksOf(runs, each, at, ends) {
 // on a large model, which a browser may leave lying for a while. Returns a function that
 // gives `n` numbers of the array `name`, which hold whatever was left in them; they are good
 // until that name is asked for again. A name in `turns` stands for two arrays, given in turn,
-// so that a level can be made out of the one before.
+// so that a level can be made out of the one before. Its `end` gives them all back.
 function lender() {
   const kept = {}, turns = { tri: 0, ends: 0 };
-  return (name, Kind, n) => {
-    const key = name in turns ? name + (turns[name] ^= 1) : name;
-    if (!(kept[key]?.length >= n)) kept[key] = new Kind(2 ** Math.ceil(Math.log2(Math.max(16, n))));
+  const lend = (name, Kind, n) => {
+    const key = name in turns ? name + (turns[name] ^= 1) : name, had = kept[key];
+    if (!(had?.length >= n)) {
+      if (had) release([had]);
+      // One that has to grow is likely to again.
+      kept[key] = new Kind(had ? 2 ** Math.ceil(Math.log2(n)) : n);
+    }
     return kept[key].subarray(0, n);
   };
+  lend.end = () => release(Object.values(kept));
+  return lend;
 }
 
 // Returns a function that thins the triangles `tri` of a body to cells of size `cell` from
