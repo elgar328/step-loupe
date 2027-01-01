@@ -689,13 +689,19 @@ let aspect = 1;
 // The view is drawn only when something in it changed, so a large model at rest costs
 // nothing. Whatever changes the picture calls redraw(); all calls up to the next frame
 // make one drawing. While the view itself moves (`moving`), a large model is drawn in its
-// coarse form, and as it is once the view has rested for SETTLE ms. It does not count as
-// rest while the view is held: a whole frame would stand in the way of the next move.
+// coarse form. Once it rests, what shows in it is looked for (sweep), and that alone is then
+// drawn as it is; where all shows through, all of the model is, after SETTLE ms. It does not
+// count as rest while the view is held: a whole frame would stand in the way of the next move.
 const SETTLE = 200;
 let drawing = false, coarse = false, settling = 0, held = false, rough = false;
+// After each drawing and when the view is let go: sees to it that a coarse one is not the last.
 function settle() {
   clearTimeout(settling);
-  if (rough && !held) settling = setTimeout(() => redraw(), restFor(SETTLE));
+  if (!rough || held) return;
+  const state = canLook() ? sightState() : GIVEN_UP;
+  if (state === FINDING) return; // which ends in a drawing
+  if (state !== null) settling = setTimeout(() => redraw(), restFor(SETTLE));
+  else settling = setTimeout(() => { if (!held && !drawing && canLook()) sweep(); }, LOOK_REST);
 }
 function redraw(moving = false) {
   coarse ||= moving;
@@ -703,15 +709,18 @@ function redraw(moving = false) {
   drawing = true;
   requestAnimationFrame(() => {
     if (camera === persp && lastFit !== modelBox) { setPlanes(); persp.updateProjectionMatrix(); }
-    rough = coarse && showCoarse();
+    camera.updateMatrixWorld();
+    const state = coarse ? FINDING : canLook() ? sightState() ?? FINDING : GIVEN_UP;
+    rough = state === FINDING && showCoarse();
+    const some = state === KNOWN && showSight();
     drawing = coarse = false;
     light.position.copy(LIGHT_FROM).applyQuaternion(camera.quaternion);
     const began = performance.now();
     renderer.render(scene, camera);
-    timeFrame(began);
-    if (rough) showWhole();
+    timeFrame(began, !rough && !some);
+    showWhole();
     settle();
-    checkSeen();
+    lookRound();
   });
 }
 renderer.domElement.addEventListener('webglcontextrestored', () => { takeFirst(); redraw(); });
@@ -720,13 +729,13 @@ renderer.domElement.addEventListener('webglcontextrestored', () => { takeFirst()
 // A phone may take ten times as long as a desktop computer for the same triangles. render()
 // returns long before they are drawn, so a fence tells when they are, for one frame at a time.
 // From that comes how many triangles a frame may have while the view moves (`enough`, see
-// pickLevels), and how long the view has to rest before all of a large model is drawn.
+// pickLevels), and how long the view has to rest before all of a large model is drawn (`all`).
 const SLOW = 50, GOAL = 35, QUICK = 22; // ms until a frame is done: too long, aimed at, with time to spare
 const FEWEST = 5e5;                     // triangles a frame, which any card can draw
 let enough = Infinity, allMs = 0;       // `allMs`: what all of the model takes, 0 while not known
 let shapes = 0;                         // goes up when what stands in the model, or is hidden, changes
 let timing = false, late = 0, since = 0, sent = false, paces = []; // `sent`: the model has been drawn once
-function timeFrame(began) {
+function timeFrame(began, all) {
   const gl = renderer.getContext(), tris = renderer.info.render.triangles, mine = bodies, moving = rough, form = shapes, kind = look();
   if (!moving) speedUp();
   if (timing || tris < FEWEST / 10 || !renderer.capabilities.isWebGL2) return;
@@ -742,7 +751,7 @@ function timeFrame(began) {
     const ms = performance.now() - began;
     if (state === gl.WAIT_FAILED || mine !== bodies || document.hidden) return;
     if (moving) { if (levelled) slowDown(ms, tris, began); }
-    else if (tris >= HEAVY && form === shapes && kind === look()) {
+    else if (all && tris >= HEAVY && form === shapes && kind === look()) {
       // The first time it also goes to the card, which takes up to ten times as long.
       if (sent) allMs = Math.min(allMs || Infinity, ms);
       sent = true;
@@ -781,7 +790,7 @@ function orbit() {
   // that takes the camera less than a thousandth of a unit, much for a small part in metres.
   made.update = (...args) => { redraw(true); return update.apply(made, args); };
   made.addEventListener('start', () => { held = true; });
-  made.addEventListener('end', () => { held = false; settle(); checkSeen(); });
+  made.addEventListener('end', () => { held = false; settle(); lookRound(); });
   held = false;
   return made;
 }
@@ -1773,9 +1782,9 @@ function* levels(lend) {
         });
       }
       // From where each place of it was seen; edges alone are not looked for.
-      // (Nor of more places than lookFrom can tell apart.)
+      // (Nor of more places than a look can tell apart.)
       const n = b.matrices.length / 16, seen = of?.[0] === 'segs' || n > 65536 ? null : new Uint32Array(n);
-      blocks.push({ list, centre, radius, of, seen, lit: null, cut: false });
+      blocks.push({ list, centre, radius, of, seen, now: null, lit: null, cut: false });
     };
     const none = { ends: new Float32Array(0), runs: [] };
     if (k) {
@@ -1990,6 +1999,19 @@ function mergeLines({ ends, runs }, lo, cell, lend) {
 // in sight counts for little, and what never is for nothing (see below).
 // `few`: each as coarse as it may be, and none lit.
 const FRUSTUM = new THREE.Frustum(), BALL = new THREE.Sphere(), PLACE = new THREE.Matrix4();
+function setFrustum() {
+  camera.updateMatrixWorld();
+  FRUSTUM.setFromProjectionMatrix(PLACE.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+}
+// Make BALL go round a block at the place matrices[o...]. Returns how many times as large the
+// block is there, or 0 if it is out of the view.
+function ballOf(centre, radius, matrices, o) {
+  PLACE.fromArray(matrices, o);
+  const grown = PLACE.getMaxScaleOnAxis();
+  BALL.center.fromArray(centre).applyMatrix4(PLACE);
+  BALL.radius = radius * grown;
+  return FRUSTUM.intersectsSphere(BALL) ? grown : 0;
+}
 function pickLevels(few = false) {
   const kind = look(), all = [], inSight = few ? null : sightNow();
   // CSS pixels to a unit of length: at a distance of 1, or in the orthographic view at any.
@@ -1999,11 +2021,8 @@ function pickLevels(few = false) {
       for (const l of list) l.base.n = l.lit.n = 0;
       for (let o = 0; o < matrices.length; o += 16) {
         if (of ? cut : cuts?.[o / 16]) continue;
-        PLACE.fromArray(matrices, o);
-        const grown = PLACE.getMaxScaleOnAxis();
-        BALL.center.fromArray(centre).applyMatrix4(PLACE);
-        BALL.radius = radius * grown;
-        if (!FRUSTUM.intersectsSphere(BALL)) continue;
+        const grown = ballOf(centre, radius, matrices, o);
+        if (!grown) continue;
         const near = camera.isOrthographicCamera ? 1 : Math.max(camera.near, BALL.center.distanceTo(camera.position) - BALL.radius);
         const px = scale * grown / near, weight = inSight && seen ? inSight(seen[o / 16]) : 1;
         all.push({ list, form: !few && lit?.[o / 16] ? 'lit' : 'base', matrices, o, level: 0,
@@ -2049,8 +2068,7 @@ function pickLevels(few = false) {
 // Put the blocks in the bodies' place for one drawing. Returns whether there are any.
 function showCoarse(few = false) {
   if (!bodies.some((b) => b.blocks)) return false;
-  camera.updateMatrixWorld();
-  FRUSTUM.setFromProjectionMatrix(PLACE.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+  setFrustum();
   for (const b of bodies) if (b.blocks) lightBlocks(b);
   pickLevels(few);
   for (const b of bodies) {
@@ -2067,19 +2085,46 @@ function showCoarse(few = false) {
         }
         for (const { objs, at, n } of [l.base, l.lit]) {
           if (!objs) continue;
-          at.clearUpdateRanges();
-          at.addUpdateRange(0, n * 16);
-          at.needsUpdate = true;
-          for (const obj of objs) {
-            if (obj.isInstancedMesh) obj.count = n;
-            obj.visible = n > 0 && shows(obj);
-          }
+          sendPlaces(objs, at, n);
+          for (const obj of objs) obj.visible = n > 0 && shows(obj);
         }
       }
     }
     for (const o of [...(b.left || []), ...(b.partly || [])]) o.visible = shows(o);
   }
   return true;
+}
+// Put what shows of the blocks in the bodies' place for one drawing, each as it is. A body of
+// which something is lit stays whole. Returns whether any does not.
+function showSight() {
+  let some = false;
+  for (const b of bodies) {
+    if (!b.blocks || b.lit || b.runs) continue;
+    some = true;
+    b.whole.visible = false;
+    b.rough.visible = true;
+    for (const o of b.rough.children) o.visible = false;
+    for (const { list: [{ base }], now } of b.blocks) {
+      const places = [];
+      now.forEach((on, i) => { if (on) places.push(i); });
+      if (places.length) standAt(base.objs, base.at, b.matrices, places);
+    }
+    for (const o of b.left || []) o.visible = true;
+  }
+  return some;
+}
+// Show `objs`, which stand where `at` says, at these places of their body.
+function standAt(objs, at, matrices, places) {
+  places.forEach((p, k) => at.array.set(matrices.subarray(p * 16, p * 16 + 16), k * 16));
+  sendPlaces(objs, at, places.length);
+  for (const o of objs) o.visible = true;
+}
+// Draw `objs` at the first `n` places in `at`, which have changed.
+function sendPlaces(objs, at, n) {
+  at.clearUpdateRanges();
+  at.addUpdateRange(0, n * 16);
+  at.needsUpdate = true;
+  for (const obj of objs) if (obj.isInstancedMesh) obj.count = n;
 }
 function showWhole() {
   for (const b of bodies) { b.whole.visible = true; b.rough.visible = false; }
@@ -2131,8 +2176,9 @@ function leftOf(b) {
 
 // ---- what is in sight ----
 // Most of a large assembly is inside it: of ENT's 100 million triangles some 10 belong to
-// parts that show. So that the coarse form can spend its triangles on those, each block of
-// faces is looked for: from all round, once, and in the view as it stands when it rests. What was missed is drawn all the same, only coarser.
+// parts that show. So each block is looked for: in the view where it rests, as it is (sweep),
+// and from all round, once, in its coarse form (lookRound), so that while the view turns the
+// triangles go to what shows. What was missed is then drawn all the same, only coarser.
 const ROUND_ABOUT = [-1, 0, 1].flatMap((x) => [-1, 0, 1].flatMap((y) => [-1, 0, 1].map((z) => new THREE.Vector3(x, y, z))))
   .filter((v) => v.lengthSq()).map((v) => v.normalize()); // 26, a bit each in `seen`
 const IN_VIEW = 1 << 26, ONCE = 1 << 27; // the view it last rested in, and any before
@@ -2140,6 +2186,8 @@ const NEARBY = Math.cos(40 * Math.PI / 180);
 const LOOK_SIZE = 1000; // pixels to a side
 const LOOK_REST = 50;   // ms at rest before a look, and between two, if not longer
 const LOOK_LONG = 30;   // ms: a look that takes longer waits until the view rests
+const MOST_TOLD = 65535; // as a look tells of a pixel what it shows and at which place, in two bytes each
+// Draws numbers in place of colours.
 const lookMaterial = new THREE.ShaderMaterial({
   glslVersion: THREE.GLSL3, side: THREE.DoubleSide, forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: 3, polygonOffsetUnits: 3,
   uniforms: { which: { value: 0 } },
@@ -2154,7 +2202,6 @@ const lookMaterial = new THREE.ShaderMaterial({
       #endif
       gl_Position = projectionMatrix * modelViewMatrix * at;
     }`,
-  // Both numbers in two bytes each.
   fragmentShader: `uniform highp uint which;
     in highp float place;
     out highp vec4 told;
@@ -2163,18 +2210,34 @@ const lookMaterial = new THREE.ShaderMaterial({
       told = vec4( uvec4( which & 255u, which >> 8, p & 255u, p >> 8 ) ) / 255.0;
     }`,
 });
-const lookTarget = new THREE.WebGLRenderTarget(LOOK_SIZE, LOOK_SIZE, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+// The same for edges, those that stand once and those of repeated parts. An instance of the
+// first is a segment.
+const lookLines = new Map([[M.edges, '0.0'], [PLACED.get(M.edges), 'float( gl_InstanceID )']].map(([from, place]) => {
+  const m = from.clone();
+  m.uniforms = { ...from.uniforms, segments: { value: null }, which: { value: 0 } };
+  m.vertexShader = swapped(from.vertexShader, 'void main() {', `out highp float place;
+    void main() { place = ${place};`);
+  m.fragmentShader = lookMaterial.fragmentShader;
+  m.glslVersion = THREE.GLSL3;
+  return [from, m];
+}));
+const lookTarget = (w, h) => new THREE.WebGLRenderTarget(w, h, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+const roundTarget = lookTarget(LOOK_SIZE, LOOK_SIZE), sightTarget = lookTarget(1, 1);
 let levelled = false, looked = 0;    // are there levels, and from how many sides it was looked at
-let seenFrom = '', seenWay = null;   // the view last looked at, and its direction
-let seenTimer = 0, roundTimer = 0;   // for the look at the view, and for those from all round
+// What is known of the view `key`, if it rested there: { key, state }. Once it is KNOWN, a
+// block's `now` has a 1 for each of its places that shows; GIVEN_UP is for good.
+let sight = null;
+const FINDING = 0, KNOWN = 1, GIVEN_UP = 2;
+let seenWay = null;                  // the direction of the view last looked at
+let roundTimer = 0;
 let lookMs = 0;                      // from the start of a look until its picture is here
-let flight = null;                   // the fence of a picture on its way from the card, see readLater
-let lookBuffer = null, lookPixels = null; // what it comes by, and in
+let flight = null;                   // the fence of what a look waits for, see onceDrawn
+let lookBuffer = null, lookPixels = null; // what its picture comes by, and in
 function forgetSeen() {
-  clearTimeout(seenTimer); clearTimeout(roundTimer); roundTimer = 0;
+  clearTimeout(roundTimer); roundTimer = 0;
   dropFlight();
-  looked = 0; seenFrom = '';
-  for (const { blocks } of bodies) for (const { seen } of blocks || []) seen?.fill(0);
+  looked = 0; sight = seenWay = null;
+  for (const { blocks } of bodies) for (const block of blocks || []) { block.seen?.fill(0); block.now = null; }
 }
 // Returns what a block counts for that was seen from `bits`, or null if that is not known or
 // all shows through.
@@ -2182,99 +2245,193 @@ function sightNow() {
   if (looked < ROUND_ABOUT.length || look() !== SOLID) return null;
   const way = camera.getWorldDirection(new THREE.Vector3()).negate();
   const near = ROUND_ABOUT.reduce((bits, v, i) => (v.dot(way) > NEARBY ? bits | 1 << i : bits), 0);
-  const view = seenFrom && seenWay.dot(way) > NEARBY ? IN_VIEW : 0;
+  const view = seenWay?.dot(way) > NEARBY ? IN_VIEW : 0;
   return (bits) => (!bits ? 0 : bits & view ? 1 : bits & near ? (view ? 0.1 : 1) : 0.01);
 }
 const canLook = () => levelled && look() === SOLID && bodies.some((b) => b.blocks) && !renderer.getContext().isContextLost();
-// After each drawing, when the view is let go, and when a look is done: looks at the view
-// once it rests.
-function checkSeen() {
-  lookRound();
-  clearTimeout(seenTimer);
-  if (flight || held || rough || !canLook()) return;
-  const from = [camera.id, view.clientWidth, view.clientHeight, ...camera.matrixWorld.elements, ...camera.projectionMatrix.elements].join();
-  if (from === seenFrom) return;
-  seenTimer = setTimeout(() => {
-    if (flight || held || rough || drawing || !canLook()) return;
-    const way = camera.getWorldDirection(new THREE.Vector3()).negate(); // it may have turned on by then
-    lookFrom(camera, IN_VIEW | ONCE, () => {
-      for (const { blocks } of bodies) for (const { seen } of blocks || []) seen?.forEach((bits, i) => { seen[i] = bits & ~IN_VIEW; });
-      seenFrom = from; seenWay = way;
-    });
-  }, restFor(LOOK_REST));
+const viewKey = () => [camera.id, view.clientWidth, view.clientHeight, ...camera.matrixWorld.elements, ...camera.projectionMatrix.elements].join();
+// What is known of the view as it stands, or null.
+const sightState = () => (sight?.key === viewKey() ? sight.state : null);
+// Finds what shows in the view, to the pixel, without standing in the way of the next move:
+// all of the model is drawn as it is into one picture of numbers, no more of it in a frame
+// than a frame has while the view moves, and one slice on the card at a time. Ends when the
+// view moves. The picture is read once with the faces alone: what lies between two edges, or
+// under one, may be thinner than its pixels.
+function sweep() {
+  const key = viewKey(), mine = sight = { key, state: FINDING }, way = camera.getWorldDirection(new THREE.Vector3()).negate();
+  dropFlight(); // a look from all round, which is taken again
+  const [faces, edges] = sweepJobs(), jobs = [...faces, ...edges];
+  // Half the screen's pixels find as much as all, and a million of a large screen nearly so.
+  // (With four million the card often took 0.6 GB more for ENT.)
+  const { clientWidth: w, clientHeight: h } = view, finer = Math.min(Math.max(1, renderer.getPixelRatio() / 2), LOOK_SIZE / Math.sqrt(w * h));
+  sightTarget.setSize(Math.ceil(w * finer), Math.ceil(h * finer));
+  for (const { matrices, blocks } of bodies) for (const block of blocks || []) block.now = new Uint8Array(matrices.length / 16);
+  let next = 0;
+  // In the next frame, but not before the card is done with what it has.
+  const goOn = () => requestAnimationFrame(() => {
+    if (sight === mine) onceDrawn((fine) => { if (fine) step(); else end(GIVEN_UP); });
+  });
+  const step = () => {
+    if (held || !canLook() || viewKey() !== key) { sight = null; lookRound(); return; }
+    next = drawSlice(jobs, next, next < faces.length ? faces.length : jobs.length);
+    if (next === faces.length || next === jobs.length) readLater(sightTarget, read); else goOn();
+  };
+  const read = (pixels) => {
+    if (!pixels) return end(GIVEN_UP);
+    eachTold(pixels, (n, i) => { const { block, places } = jobs[n - 1]; block.now[places[i]] = 1; });
+    if (next < jobs.length) goOn(); else end(KNOWN);
+  };
+  const end = (state) => {
+    mine.state = state;
+    if (state === KNOWN) {
+      for (const { blocks } of bodies) for (const { now, seen } of blocks || []) {
+        seen?.forEach((bits, i) => { seen[i] = now[i] ? bits | IN_VIEW | ONCE : bits & ~IN_VIEW; });
+      }
+      seenWay = way;
+    }
+    if (!held && viewKey() === key) redraw(); else lookRound();
+  };
+  if (jobs.length > MOST_TOLD) end(GIVEN_UP); else if (jobs.length) goOn(); else end(KNOWN);
 }
-// From all round, one look at a time. Who turns the view as soon as the model shows, and
-// hardly rests, needs these the most: so they go on while it moves, a frame lost now and
-// then, unless the card is slow.
+// What there is to draw for a sweep, as { block, matrices, base, obj, places, tris }: an
+// object of a block at some of its places in the view: [faces, edges], each in the order in
+// which three.js would draw them, as of two at the same depth the last one shows.
+function sweepJobs() {
+  const most = Math.min(ENOUGH, enough), jobs = [[], []];
+  setFrustum();
+  const toScreen = PLACE.clone();
+  for (const { blocks, matrices, cut: cuts } of bodies) for (const block of blocks || []) {
+    const { list: [{ base }], centre, radius, of, cut } = block, all = [];
+    for (let i = 0; i < matrices.length / 16; i++) {
+      if (!(of ? cut : cuts?.[i]) && ballOf(centre, radius, matrices, i * 16)) all.push(i);
+    }
+    if (!all.length) continue;
+    for (const obj of base.objs) {
+      const line = obj.material !== M.face, tris = line ? base.tris[LINES] : base.tris[SOLID] - base.tris[LINES];
+      const z = obj.geometry.boundingSphere.center.clone().applyMatrix4(toScreen).z, n = Math.min(MOST_TOLD, Math.max(1, Math.floor(most / tris)));
+      for (let i = 0; i < all.length; i += n) {
+        const places = all.slice(i, i + n);
+        jobs[+line].push({ block, matrices, base, obj, places, tris: tris * places.length, z });
+      }
+    }
+  }
+  return jobs.map((some) => some.sort((a, b) => a.obj.material.id - b.obj.material.id || a.z - b.z || a.obj.id - b.obj.id));
+}
+// Draws the jobs from `i` up to `end` that go into one frame, and before the first of them all
+// that has no blocks but may hide some. Returns the number of the next.
+function drawSlice(jobs, i, end) {
+  const which = new Map(), used = new Set(), most = Math.min(ENOUGH, enough), first = !i;
+  try {
+    for (const b of bodies) {
+      b.whole.visible = first && !b.blocks;
+      b.rough.visible = !!b.blocks;
+      for (const o of b.rough.children) o.visible = false;
+      if (first) for (const o of b.left || []) o.visible = true;
+    }
+    for (let tris = 0; i < end; i++) {
+      const { base, obj, matrices, places } = jobs[i];
+      tris += jobs[i].tris;
+      if (used.has(base) || (used.size && tris > most)) break; // `base` stands at one lot of places in a drawing
+      used.add(base);
+      standAt([obj], base.at, matrices, places);
+      which.set(obj, i + 1);
+    }
+    renderer.autoClear = first;
+    drawNumbers(camera, sightTarget, which, first);
+  } finally {
+    renderer.autoClear = true;
+    showWhole();
+  }
+  return i;
+}
+// After each drawing, when the view is let go, and when a look is done: looks from all round,
+// one look at a time. Who turns the view as soon as the model shows, and hardly rests, needs
+// these the most: so they go on while it moves, a frame lost now and then, unless the card
+// is slow.
 function lookRound() {
-  if (flight || roundTimer || looked === ROUND_ABOUT.length || !canLook()) return;
+  const wait = () => flight || sight?.state === FINDING || !canLook();
+  if (roundTimer || looked === ROUND_ABOUT.length || wait()) return;
   roundTimer = setTimeout(() => {
     roundTimer = 0;
     // The first look also makes the shader. A drawing once the view rests comes here again.
     const slow = allMs > 2 * SLOW || enough < ENOUGH || (looked > 1 && lookMs > LOOK_LONG);
-    if (flight || !canLook() || ((held || rough) && slow)) return;
+    if (wait() || ((held || rough) && slow)) return;
     const { center, radius } = (shownBox || modelBox).getBoundingSphere(new THREE.Sphere()), way = ROUND_ABOUT[looked];
     const eye = new THREE.OrthographicCamera(-radius, radius, radius, -radius, radius * 0.5, radius * 3.5);
     if (Math.abs(way.y) > 0.9) eye.up.set(1, 0, 0);
     eye.position.copy(center).addScaledVector(way, radius * 2);
     eye.lookAt(center);
-    const began = performance.now();
-    lookFrom(eye, 1 << looked, () => {
-      const ms = performance.now() - began;
-      if (!document.hidden) lookMs = looked > 1 ? Math.min(lookMs, ms) : ms;
-      looked++;
-    });
+    lookFrom(eye, 1 << looked);
   }, Math.max(LOOK_REST, 3 * lookMs));
 }
-// Marks with `bits` what `eye` sees, once that is known; `arrived` is called just before.
-function lookFrom(eye, bits, arrived) {
-  const was = camera, others = [], faces = [], blocks = [null];
+function lookFrom(eye, bit) {
+  const was = camera, blocks = [null], which = new Map(), began = performance.now();
   eye.updateMatrixWorld();
   try {
     camera = eye;
     showCoarse(true);
-    const which = new Map();
-    for (const b of bodies) for (const block of b.blocks || []) for (const { base } of block.list) {
+    for (const b of bodies) for (const { list, seen } of b.blocks || []) for (const { base } of list) {
+      if (!seen || !base.n || blocks.length > MOST_TOLD) continue;
       // The next drawing puts other places in `base`.
-      if (block.seen && base.n) for (const o of base.objs) if (o.material === M.face) which.set(o, blocks.push({ seen: block.seen, places: base.places.slice(0, base.n) }) - 1);
+      for (const o of base.objs) if (o.material === M.face) which.set(o, blocks.push({ seen, places: base.places.slice(0, base.n) }) - 1);
     }
-    scene.traverseVisible((o) => {
-      if (!o.material) return;
-      (o.material === M.face || o.material === M.hiOnly ? faces : others).push(o);
-    });
-    for (const o of faces) {
-      const n = which.get(o) || 0; // two bytes hold no more than 65535
-      o.onBeforeRender = () => { lookMaterial.uniforms.which.value = n < 65536 ? n : 0; lookMaterial.uniformsNeedUpdate = true; };
-    }
-    for (const o of others) o.visible = false;
-    scene.overrideMaterial = lookMaterial;
-    renderer.setRenderTarget(lookTarget);
-    renderer.render(scene, eye);
+    drawNumbers(eye, roundTarget, which, true);
   } finally {
-    renderer.setRenderTarget(null);
-    scene.overrideMaterial = null;
-    for (const o of others) o.visible = true;
-    for (const o of faces) delete o.onBeforeRender;
     camera = was;
     showWhole();
   }
-  readLater(lookTarget, (pixels) => {
-    arrived();
-    let last = 0;
-    for (let i = 0; i < pixels.length; i++) {
-      const told = pixels[i];
-      if (told === last) continue;
-      last = told;
-      const hit = blocks[told & 65535];
-      if (hit) hit.seen[hit.places[told >>> 16]] |= bits;
-    }
-    checkSeen();
+  readLater(roundTarget, (pixels) => {
+    if (!pixels) return;
+    const ms = performance.now() - began;
+    if (!document.hidden) lookMs = looked > 1 ? Math.min(lookMs, ms) : ms;
+    looked++;
+    eachTold(pixels, (n, i) => { const { seen, places } = blocks[n]; seen[places[i]] |= bit; });
+    lookRound();
   });
+}
+// Draw `which`, a map of faces and edges in the scene to their numbers, into `target`, and
+// with `others` all other solid faces too, as 0.
+function drawNumbers(eye, target, which, others) {
+  const were = [], hidden = [];
+  scene.traverseVisible((o) => {
+    if (!o.material) return;
+    if (which.has(o) || (others && (o.material === M.face || o.material === M.hiOnly))) were.push([o, o.material, Object.hasOwn(o, 'onBeforeRender') && o.onBeforeRender]);
+    else hidden.push(o);
+  });
+  try {
+    for (const o of hidden) o.visible = false;
+    for (const [o] of were) {
+      const n = which.get(o) || 0, m = o.material = lookLines.get(o.material) || lookMaterial;
+      o.onBeforeRender = () => {
+        m.uniforms.which.value = n;
+        if (o.userData.ends) m.uniforms.segments.value = o.userData.ends;
+        m.uniformsNeedUpdate = true;
+      };
+    }
+    renderer.setRenderTarget(target);
+    renderer.render(scene, eye);
+  } finally {
+    renderer.setRenderTarget(null);
+    for (const [o, material, before] of were) {
+      o.material = material;
+      if (before) o.onBeforeRender = before; else delete o.onBeforeRender;
+    }
+    for (const o of hidden) o.visible = true;
+    for (const m of lookLines.values()) m.uniforms.segments.value = null; // the last one drawn would stay in memory
+  }
+}
+// Calls fn(number, place) for what such a picture shows, often more than once.
+function eachTold(pixels, fn) {
+  for (let i = 0, last = 0; i < pixels.length; i++) {
+    const told = pixels[i];
+    if (told === last) continue;
+    last = told;
+    if (told & MOST_TOLD) fn(told & MOST_TOLD, told >>> 16);
+  }
 }
 // Calls `done` with the picture in `target`, a number for each pixel, when the card has drawn
 // it: to read it at once is to wait for all that the card still has to do, a frame or two
-// while the view moves. One picture at a time, so look at `flight` first. If the context
-// is lost it never comes, and the next drawing begins anew.
+// while the view moves. With null if it cannot be had.
 function readLater(target, done) {
   const gl = renderer.getContext(), n = target.width * target.height;
   renderer.setRenderTarget(target);
@@ -2283,20 +2440,28 @@ function readLater(target, done) {
   gl.readPixels(0, 0, target.width, target.height, gl.RGBA, gl.UNSIGNED_BYTE, 0);
   gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
   renderer.setRenderTarget(null);
-  const fence = flight = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-  if (!fence) return;
+  onceDrawn((fine) => {
+    if (!fine) return done(null);
+    if (!(lookPixels?.length >= n)) lookPixels = new Uint32Array(n);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, lookBuffer);
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, lookPixels, 0, n);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    done(lookPixels.subarray(0, n));
+  });
+}
+// Calls done(true) when the card has done all it was given, or done(false) if that cannot be
+// known, as the context is lost. One wait at a time, so look at `flight` first; one that is
+// dropped calls nothing.
+function onceDrawn(done) {
+  const gl = renderer.getContext(), fence = flight = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  if (!fence) return done(false);
   gl.flush();
   const check = () => {
     if (flight !== fence) return; // dropped
     const state = gl.clientWaitSync(fence, 0, 0);
     if (state === gl.TIMEOUT_EXPIRED) return setTimeout(check, 2);
     dropFlight();
-    if (state === gl.WAIT_FAILED) return;
-    if (!(lookPixels?.length >= n)) lookPixels = new Uint32Array(n);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, lookBuffer);
-    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, lookPixels, 0, n);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    done(lookPixels.subarray(0, n));
+    done(state !== gl.WAIT_FAILED);
   };
   setTimeout(check);
 }
@@ -3157,7 +3322,7 @@ canvas.addEventListener('click', (e) => {
 canvas.addEventListener('pointercancel', endPress);
 canvas.addEventListener('pointerleave', endLook);
 canvas.addEventListener('wheel', endLook, { passive: true });
-canvas.addEventListener('webglcontextlost', () => { dropPicks(); dropFlight(); lookBuffer = null; });
+canvas.addEventListener('webglcontextlost', () => { dropPicks(); dropFlight(); lookBuffer = sight = null; });
 window.addEventListener('resize', endLook);
 // The menu in the view is for the solid under the pointer, or for what is selected if that
 // is a solid or a part that holds it.

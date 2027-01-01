@@ -55,8 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A file of 4 MB or more opens in about a quarter less time: its faces are filled on
   two processor cores. Not on phones and tablets, which are short of memory.
 - A large model turns, zooms and follows the sidebar's edge smoothly: while the
-  view moves it is drawn in a coarser form, off by a pixel or two, and whole
-  again as soon as the view rests. This needs WebGL 2.
+  view moves it is drawn in a coarser form, off by a pixel or two, and as it is
+  once the view rests. What other parts hide is then left out, so the next move
+  starts at once. This needs WebGL 2.
 - Selecting a large assembly, or passing over its rows in the tree, no longer
   slows the view: what is selected takes the coarser form too while things move.
 - Selecting a face, or a dimension or tolerance on one, colours the face as
