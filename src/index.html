@@ -75,8 +75,6 @@
     display: block; width: 100% !important; height: 100% !important;
     -webkit-tap-highlight-color: transparent;
   }
-  /* the shade in corners, over the picture; its rows go from the bottom up */
-  #view #shade { position: absolute; inset: 0; opacity: 0; transform: scaleY(-1); pointer-events: none; }
   /* A held finger opens the menu; without this, iOS Safari selects as in text as well. */
   #view, #row-menu { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   pre { white-space: pre-wrap; word-break: break-all; margin: 4px 0; font-size: 11px; color: var(--muted); }
@@ -713,7 +711,6 @@ function redraw(moving = false) {
     timeFrame(began);
     if (rough) showWhole();
     settle();
-    checkShade();
     checkSeen();
   });
 }
@@ -727,6 +724,7 @@ renderer.domElement.addEventListener('webglcontextrestored', () => { takeFirst()
 const SLOW = 50, GOAL = 35, QUICK = 22; // ms until a frame is done: too long, aimed at, with time to spare
 const FEWEST = 5e5;                     // triangles a frame, which any card can draw
 let enough = Infinity, allMs = 0;       // `allMs`: what all of the model takes, 0 while not known
+let shapes = 0;                         // goes up when what stands in the model, or is hidden, changes
 let timing = false, late = 0, since = 0, sent = false, paces = []; // `sent`: the model has been drawn once
 function timeFrame(began) {
   const gl = renderer.getContext(), tris = renderer.info.render.triangles, mine = bodies, moving = rough, form = shapes, kind = look();
@@ -783,7 +781,7 @@ function orbit() {
   // that takes the camera less than a thousandth of a unit, much for a small part in metres.
   made.update = (...args) => { redraw(true); return update.apply(made, args); };
   made.addEventListener('start', () => { held = true; });
-  made.addEventListener('end', () => { held = false; settle(); checkShade(); checkSeen(); });
+  made.addEventListener('end', () => { held = false; settle(); checkSeen(); });
   held = false;
   return made;
 }
@@ -1039,7 +1037,7 @@ function storedStop() {
 let hiNode = null, hiPlace = null, hiObjs = [], hiMeshes = [];
 
 function clearScene() {
-  shapes++; hideShade(0); forgetSeen(); levelled = sent = false; allMs = 0; paces = [];
+  shapes++; forgetSeen(); levelled = sent = false; allMs = 0; paces = [];
   clearHighlight(); endPress(); dropPicks(); lastPick = null; // first: they share buffers with what goes next
   for (const b of bodies) dropCuts(b);
   scene.remove(root);
@@ -1113,174 +1111,6 @@ function showBase() {
       for (const o of objs) o.visible = shows(o) && !(lit && (o.userData.k === 'face' || (o.userData.k === 'edges' && look() !== CLEAR)));
     }
   }
-}
-
-// ---- shade in corners ----
-// Where surfaces lie close, less light comes in. Solid faces get that shade once the view
-// has rested for a moment: worked out from their depth, in black that is more or less
-// clear, on a canvas of its own over the picture. So it comes and goes by that canvas's
-// opacity alone, and the model is not drawn again for it. One pixel to a CSS pixel is
-// enough, as the shade is soft, and keeps it small.
-const SHADE_REST = 120;                 // ms at rest before it is worked out, if not longer (restFor)
-const SHADE_IN = 3, SHADE_OUT = 0.12; // seconds
-const SHADE_REACH = 0.02; // how far a surface shades another, of the view's height
-const SHADE_POWER = 0.6;  // how dark
-const shade = document.createElement('canvas'), shade2d = shade.getContext('2d');
-shade.id = 'shade';
-view.prepend(shade); // over the picture, under what else is placed over it
-
-const shadeWith = { depth: { value: null }, open: { value: null }, toView: { value: null }, toClip: { value: null }, size: { value: new THREE.Vector2() } };
-const shadePass = (main) => new THREE.RawShaderMaterial({
-  glslVersion: THREE.GLSL3, uniforms: shadeWith, depthTest: false, depthWrite: false,
-  vertexShader: 'in vec3 position; void main() { gl_Position = vec4( position.xy, 0.0, 1.0 ); }',
-  fragmentShader: `
-    precision highp float;
-    precision highp sampler2D;
-    uniform sampler2D depth, open;
-    uniform mat4 toView, toClip;
-    uniform vec2 size;
-    out vec4 color;
-    const float PI = 3.14159265;
-    float depthAt( ivec2 p ) { return texelFetch( depth, p, 0 ).r; } // 1 where there is no face
-    // The point seen at a pixel, in the camera's axes.
-    vec3 at( ivec2 p ) {
-      vec4 v = toView * vec4( ( vec2( p ) + 0.5 ) / size * 2.0 - 1.0, depthAt( p ) * 2.0 - 1.0, 1.0 );
-      return v.xyz / v.w;
-    }
-    bool flatView() { return toClip[ 3 ][ 3 ] == 1.0; } // orthographic
-    // How long a pixel is at the point c.
-    float pixelAt( vec3 c ) { return 2.0 / ( size.y * toClip[ 1 ][ 1 ] ) * ( flatView() ? 1.0 : - c.z ); }
-    // The way the surface faces at c. To each side the neighbour nearer in depth is the
-    // one likely to be on the same surface.
-    vec3 facing( ivec2 p, vec3 c ) {
-      ivec2 top = ivec2( size ) - 1, x = ivec2( 1, 0 ), y = ivec2( 0, 1 );
-      vec3 l = c - at( max( p - x, 0 ) ), r = at( min( p + x, top ) ) - c;
-      vec3 b = c - at( max( p - y, 0 ) ), t = at( min( p + y, top ) ) - c;
-      bool left = p.x == top.x || ( p.x > 0 && abs( l.z ) < abs( r.z ) );
-      bool below = p.y == top.y || ( p.y > 0 && abs( b.z ) < abs( t.z ) );
-      return normalize( cross( left ? l : r, below ? b : t ) );
-    }
-    ${main}`,
-});
-// How open the sky over a point is (GTAO): in a few planes through the line of sight, how
-// low the horizon lies to both sides. The planes turn from pixel to pixel in a pattern of
-// 4x4, which the second pass evens out.
-const shadeTrace = shadePass(`
-  const int PLANES = 3, STEPS = 8;
-  void main() {
-    ivec2 p = ivec2( gl_FragCoord.xy ), top = ivec2( size ) - 1;
-    color = vec4( 1.0 );
-    if ( depthAt( p ) == 1.0 ) return;
-    vec3 c = at( p ), n = facing( p, c ), v = flatView() ? vec3( 0.0, 0.0, 1.0 ) : normalize( - c );
-    float reach = ${SHADE_REACH.toFixed(3)} * size.y, far = reach * pixelAt( c );
-    int k = ( p.x & 3 ) * 4 + ( p.y & 3 );
-    float turn = float( ( k * 7 ) & 15 ) / 16.0, start = float( ( k * 11 + 3 ) & 15 ) / 16.0;
-    float sum = 0.0;
-    for ( int i = 0; i < PLANES; i ++ ) {
-      float a = PI * ( float( i ) + turn ) / float( PLANES );
-      vec2 way = vec2( cos( a ), sin( a ) );
-      vec3 axis = normalize( cross( vec3( way, 0.0 ), v ) ), m = n - axis * dot( n, axis );
-      float len = max( length( m ), 1e-5 );
-      float g = sign( dot( m, cross( v, axis ) ) ) * acos( clamp( dot( m, v ) / len, - 1.0, 1.0 ) );
-      vec2 bare = vec2( cos( g - PI / 2.0 ), cos( g + PI / 2.0 ) ), high = bare; // the surface's own horizon
-      for ( int s = 0; s < STEPS; s ++ ) {
-        float f = ( float( s ) + start ) / float( STEPS );
-        vec2 off = way * ( 1.0 + f * f * reach );
-        for ( int e = 0; e < 2; e ++ ) {
-          ivec2 q = p + ivec2( round( e == 0 ? - off : off ) );
-          if ( q != clamp( q, ivec2( 0 ), top ) || depthAt( q ) == 1.0 ) continue;
-          vec3 to = at( q ) - c;
-          float d = length( to );
-          high[ e ] = max( high[ e ], mix( bare[ e ], dot( to / d, v ), clamp( 1.0 - d * d / ( far * far ), 0.0, 1.0 ) ) );
-        }
-      }
-      vec2 h = acos( clamp( high, - 1.0, 1.0 ) ) * vec2( - 1.0, 1.0 );
-      h = g + vec2( max( h.x - g, - PI / 2.0 ), min( h.y - g, PI / 2.0 ) );
-      sum += len * 0.25 * ( 2.0 * cos( g ) + 2.0 * ( h.x + h.y ) * sin( g ) - cos( 2.0 * h.x - g ) - cos( 2.0 * h.y - g ) );
-    }
-    color = vec4( clamp( sum / float( PLANES ), 0.0, 1.0 ) );
-  }`);
-// The mean over the pattern, of what lies in the plane of the pixel's own surface.
-const shadeSmooth = shadePass(`
-  void main() {
-    ivec2 p = ivec2( gl_FragCoord.xy ), top = ivec2( size ) - 1;
-    color = vec4( 0.0 );
-    if ( depthAt( p ) == 1.0 ) return;
-    vec3 c = at( p ), n = facing( p, c );
-    float near = 2.0 * pixelAt( c ), sum = 0.0, all = 0.0;
-    for ( int y = - 2; y <= 2; y ++ ) for ( int x = - 2; x <= 2; x ++ ) {
-      ivec2 q = clamp( p + ivec2( x, y ), ivec2( 0 ), top );
-      if ( depthAt( q ) == 1.0 ) continue;
-      float w = ( abs( x ) == 2 ? 0.5 : 1.0 ) * ( abs( y ) == 2 ? 0.5 : 1.0 ) * max( 1e-4, 1.0 - abs( dot( at( q ) - c, n ) ) / near );
-      sum += w * texelFetch( open, q, 0 ).r;
-      all += w;
-    }
-    color.a = 1.0 - pow( sum / all, ${SHADE_POWER.toFixed(2)} );
-  }`);
-const shadeQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), shadeTrace);
-shadeQuad.frustumCulled = false;
-if (renderer.capabilities.isWebGL2) {
-  // Ahead of the first use, which would else wait for them: a quarter of a second.
-  for (const m of [shadeTrace, shadeSmooth]) { shadeQuad.material = m; renderer.compileAsync(shadeQuad, camera); }
-}
-const shadeDepth = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, colorWrite: false });
-const shadeTarget = (options) => new THREE.WebGLRenderTarget(1, 1, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false, ...options });
-const shadeFaces = shadeTarget({ format: THREE.RedFormat, depthBuffer: true, depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType) });
-const shadeOpen = shadeTarget({ format: THREE.RedFormat }), shadeOut = shadeTarget();
-
-let shapes = 0;                // goes up when what stands in the model, or is hidden, changes
-let shadeOf = '', shading = 0; // the view the shade is for, and the timer until it is worked out
-let shaded = false;
-function hideShade(seconds = SHADE_OUT) {
-  clearTimeout(shading); shading = 0; shaded = false;
-  shade.style.transition = `opacity ${seconds}s linear`;
-  shade.style.opacity = 0;
-}
-// After each drawing, and when the view is let go. What is lit or under the mouse changes
-// the picture but not the shade.
-function checkShade() {
-  const of = [camera.id, look(), shapes, view.clientWidth, view.clientHeight, ...camera.matrixWorld.elements, ...camera.projectionMatrix.elements].join();
-  if (of !== shadeOf) { shadeOf = of; hideShade(); }
-  if (shaded || shading || look() !== SOLID || !bodies.some((b) => b.n.tri) || !renderer.capabilities.isWebGL2) return;
-  // Held, still coarse or about to be drawn by then: letting go, or the drawing, comes here again.
-  shading = setTimeout(() => { shading = 0; if (!held && !rough && !drawing) drawShade(); }, restFor(SHADE_REST));
-}
-function drawShade() {
-  const w = view.clientWidth, h = view.clientHeight, box = shownBox || modelBox;
-  if (!w || !h || box.isEmpty() || renderer.getContext().isContextLost()) return;
-  if (shade.width !== w || shade.height !== h) {
-    for (const t of [shadeFaces, shadeOpen, shadeOut]) t.setSize(w, h);
-    shade.width = w; shade.height = h;
-  }
-  // The view's own range of depth is far too wide for close-ups: here that of the model, or
-  // of what is left of it once Fit to view has found its box.
-  const { near, far } = camera, { center, radius } = box.getBoundingSphere(new THREE.Sphere());
-  const away = -center.applyMatrix4(camera.matrixWorldInverse).z, reach = radius * 1.01, others = [];
-  const draw = (what, to) => { renderer.setRenderTarget(to); renderer.render(what, camera); };
-  const image = shade2d.createImageData(w, h);
-  try {
-    camera.near = Math.max(near, away - reach); camera.far = Math.max(camera.near * 1.01, Math.min(far, away + reach));
-    camera.updateProjectionMatrix();
-    scene.traverseVisible((o) => { if (o.material && ![M.face, M.hiFace, M.hiOnly].includes(o.material)) others.push(o); });
-    for (const o of others) o.visible = false;
-    scene.overrideMaterial = shadeDepth;
-    draw(scene, shadeFaces);
-    shadeWith.depth.value = shadeFaces.depthTexture; shadeWith.open.value = shadeOpen.texture; shadeWith.size.value.set(w, h);
-    shadeWith.toView.value = camera.projectionMatrixInverse; shadeWith.toClip.value = camera.projectionMatrix;
-    shadeQuad.material = shadeTrace; draw(shadeQuad, shadeOpen);
-    shadeQuad.material = shadeSmooth; draw(shadeQuad, shadeOut);
-    renderer.readRenderTargetPixels(shadeOut, 0, 0, w, h, image.data);
-  } finally {
-    renderer.setRenderTarget(null);
-    scene.overrideMaterial = null;
-    for (const o of others) o.visible = true;
-    camera.near = near; camera.far = far;
-    camera.updateProjectionMatrix();
-  }
-  shade2d.putImageData(image, 0, 0); // upside down, which the style sheet undoes
-  shade.style.transition = `opacity ${SHADE_IN}s ease-in-out`;
-  shade.style.opacity = 1;
-  shaded = true;
 }
 
 // Kinds of geometry the reader sends; a fallback is a straight segment
@@ -2353,7 +2183,7 @@ function sightNow() {
   return (bits) => (!bits ? 0 : bits & view ? 1 : bits & near ? (view ? 0.1 : 1) : 0.01);
 }
 const canLook = () => levelled && look() === SOLID && bodies.some((b) => b.blocks) && !renderer.getContext().isContextLost();
-// After each drawing and when the view is let go, as checkShade: looks at the view once it rests.
+// After each drawing and when the view is let go: looks at the view once it rests.
 function checkSeen() {
   lookRound();
   clearTimeout(seenTimer);
@@ -3283,7 +3113,7 @@ canvas.addEventListener('click', (e) => {
 canvas.addEventListener('pointercancel', endPress);
 canvas.addEventListener('pointerleave', endLook);
 canvas.addEventListener('wheel', endLook, { passive: true });
-canvas.addEventListener('webglcontextlost', () => { dropPicks(); hideShade(0); });
+canvas.addEventListener('webglcontextlost', () => dropPicks());
 window.addEventListener('resize', endLook);
 // The menu in the view is for the solid under the pointer, or for what is selected if that
 // is a solid or a part that holds it.

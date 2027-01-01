@@ -24,9 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   See-through faces stay grey.
 - Wireframe curves, such as those of dimensions, have a thin dark rim over solid
   faces, so they stay legible on parts of any colour.
-- Solid faces are darker where they lie close together, in corners and gaps, so
-  depth reads better. The shade comes in softly once the view rests, and costs
-  nothing while it stays so. This needs WebGL 2.
 - The report lists what was kept although it breaks the STEP schema.
 - **Up axis** in the view menu offers X as well, and **Reverse** turns the axis
   round, for a file that opens upside down or on its side. `?up=` takes all six:
