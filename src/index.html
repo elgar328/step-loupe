@@ -660,6 +660,16 @@ function readStep(file, progress, helped = helps(file)) {
 // ---- three.js scene ----
 const view = document.getElementById('view');
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+// A `flat` value is that of a triangle's last vertex, but Metal has only the first: there
+// every drawing with one makes the whole list of corners anew, which took Safari 10 GB and
+// more in seconds of moving the mouse over a large model. Any vertex will do here. Returns
+// whether the browser can be told so.
+function takeFirst() {
+  const e = renderer.getContext().getExtension('WEBGL_provoking_vertex');
+  e?.provokingVertexWEBGL(e.FIRST_VERTEX_CONVENTION_WEBGL);
+  return !!e;
+}
+const takesFirst = takeFirst();
 renderer.setPixelRatio(devicePixelRatio);
 view.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
@@ -703,7 +713,7 @@ function redraw(moving = false) {
     checkShade();
   });
 }
-renderer.domElement.addEventListener('webglcontextrestored', () => redraw());
+renderer.domElement.addEventListener('webglcontextrestored', () => { takeFirst(); redraw(); });
 // Rebuilt by setUp() and setProjection(): OrbitControls fixes its orbit axis from
 // camera.up, and its camera, when it is constructed.
 let controls = orbit();
@@ -3016,6 +3026,7 @@ canvas.addEventListener('pointermove', (e) => {
   if (pressed?.id === e.pointerId) stillPressed(e);
   if (e.pointerType !== 'mouse' || e.buttons) return;
   const big = bodies.some((b) => b.blocks);
+  if (big && MAC && !takesFirst) return; // it could take all memory, see takeFirst
   if (looking && !big) return void (lookAt = e);
   clearTimeout(looking); lookAt = e;
   looking = setTimeout(() => {
