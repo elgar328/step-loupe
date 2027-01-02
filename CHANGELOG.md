@@ -56,9 +56,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two processor cores. Not on phones and tablets, which are short of memory.
 - A large model turns, zooms and follows the sidebar's edge smoothly: while the
   view moves it is drawn in a coarser form, off by a pixel or two, and as it is
-  once the view rests. What other parts hide is then left out, so the next move
-  starts at once. Before each picture only what changed since the last is worked
-  out and sent to the graphics card. This needs WebGL 2.
+  once the view rests. The coarse form is made aside from the page, so the view
+  turns smoothly from the moment a file opens. What other parts hide is left out
+  once the view rests, so the next move starts at once. Before each picture only
+  what changed since the last is worked out and sent to the graphics card. This
+  needs WebGL 2.
+- The downloaded file holds the licences of three.js and meshoptimizer, which are
+  built in.
 - Selecting a large assembly, or passing over its rows in the tree, no longer
   slows the view: what is selected takes the coarser form too while things move.
 - Selecting a face, or a dimension or tolerance on one, colours the face as

@@ -50,7 +50,7 @@ wasm-pack build --target no-modules --release
 python3 scripts/build_single.py   # → step-loupe.html
 ```
 
-The result is a single `step-loupe.html` with the reader and three.js built
+The result is a single `step-loupe.html` with the reader and the libraries built
 in, so it works offline.
 
 ## Analytics
@@ -64,5 +64,6 @@ The downloaded `step-loupe.html` carries no analytics.
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
 at your option.
 
-`step-loupe.html` includes [three.js](https://threejs.org) (MIT), whose
-files are in [`vendor/`](vendor/three-0.160.0).
+`step-loupe.html` includes [three.js](https://threejs.org) and
+[meshoptimizer](https://github.com/zeux/meshoptimizer) (both MIT), whose files
+are in [`vendor/`](vendor). Their licences are in a comment at its top.

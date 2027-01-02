@@ -486,9 +486,10 @@ import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 
 // ---- reader (step-io in wasm, in a Worker) ----
 // The wasm-bindgen glue (no-modules build) and the wasm, from ./pkg; the
-// single-file bundle inlines both in place of these two lines.
+// single-file bundle inlines them in place of these lines, and meshoptimizer with them.
 const glueSrc = await (await fetch('./pkg/step_loupe.js')).text();
 const wasmBytes = new Uint8Array(await (await fetch('./pkg/step_loupe_bg.wasm')).arrayBuffer());
+const simplifierSrc = await (await fetch('../vendor/meshoptimizer-1.3.0/meshopt_simplifier.js')).text();
 // Compiled once; each read instantiates it in a Worker of its own, ended when
 // the read answers, so the memory the read took goes back with it. A classic
 // Worker: a module Worker from a blob: URL is refused when the page is opened
@@ -1681,15 +1682,18 @@ function reach(dirs) {
 // What a frame takes goes by the triangles in it, hardly by its pixels, and a repeated part
 // of half a million is often a finger wide on screen. So what is much to draw also gets
 // coarser levels, each half as fine as the one before: a block's diagonal over N is the size
-// of a cell, and what lies within one cell becomes one. A block is a repeated part, or a run
-// of the faces or of the edges that stand once. While the view moves, each is drawn at each
-// of its places at a level that suits its size on screen and what it costs (pickLevels), and
-// not at all out of sight.
+// of a cell, and each level is off the one before by about a cell. A block is a repeated part,
+// or a run of the faces or of the edges that stand once. While the view moves, each is drawn
+// at each of its places at a level that suits its size on screen and what it costs
+// (pickLevels), and not at all out of sight.
 const HEAVY = 5e6;       // triangles a frame, from which a model gets levels
 const HEAVY_BODY = 2e4;  // and those of one body at all its places
 // The finest levels take most of the memory, and show the least: at 2048 the picture was the
 // same and ENT took 0.4 GB more, for which a phone closes the page.
 const FINEST = HANDHELD ? 512 : 1024, COARSEST = 8;
+// Workers that make the coarser triangles: with one a large model waits long for its levels,
+// with three the page stutters more and takes 0.1 GB more.
+const THINNERS = 2;
 const WORTH = 0.75;      // a level is kept if it has less than this of the one before
 const MOST_PX = 3;       // CSS pixels: no cell is larger on screen
 const HIDDEN_PX = 15;    // nor of what is never in sight
@@ -1700,34 +1704,137 @@ const BLOCK_COST = [1.5e4, 1e5]; // a run ends where its box would grow, or in a
 // The triangles to draw of a body at one place, two to a segment.
 const cost = (tris, segs) => tris + 2 * segs;
 
-// Goes on once the model is on screen, a little at a time, and stops when `bodies` are no
-// longer those shown. A model without its levels, or some of them, is drawn whole.
-function buildLevels() {
-  const mine = bodies, lend = lender(), work = levels(lend);
-  const go = () => {
-    if (bodies !== mine) return lend.end();
-    const from = performance.now();
-    try {
-      while (performance.now() - from < 10) {
-        if (!work.next().done) continue;
-        lend.end();
-        levelled = true;
-        redraw(true); // sends what this view needs to the graphics card before the first move
-        return;
-      }
-    } catch (e) { // too little memory, say
-      lend.end();
-      console.warn('no coarse levels:', e);
-      levelled = mine.some((b) => b.blocks); // those made are used
-      return;
-    }
-    setTimeout(go);
-  };
-  setTimeout(go);
+// Makes the coarser triangles of one block after another with meshoptimizer: each level is
+// the one before with what moves the surface by about a cell taken off. A classic Worker, as
+// the reader's.
+// Gets { pos, nor, tri, cells, segs }, the block with corners of its own and how many segments
+// it has at each size of cell, and answers the levels worth keeping as [number, pos, nor, tri].
+const thinnerUrl = URL.createObjectURL(new Blob([simplifierSrc.replace(/^export .*/m, ''), `
+self.onmessage = async ({ data: { pos, nor, tri, cells, segs } }) => {
+  try {
+    await MeshoptSimplifier.ready;
+    const levels = [], number = new Uint32Array(pos.length / 3);
+    // What a corner looks like counts as well: turned right round for the size of the block,
+    // in another tint for more, the further its number.
+    const looks = new Float32Array(number.length * 4), weights = [0.5, 0.5, 0.5, 1];
+    for (let i = 0; i < looks.length; i++) looks[i] = i % 4 < 3 ? nor[i] / 127 : nor[i] - nor[3];
+    let last = tri.length / 3 + 2 * segs[0];
+    cells.forEach((cell, i) => {
+      if (!i) return;
+      const had = tri;
+      [tri] = MeshoptSimplifier.simplifyWithAttributes(had, pos, 3, looks, 4, weights, null, 0, cell, ['Permissive', 'ErrorAbsolute']);
+      release([had]);
+      const now = tri.length / 3 + 2 * segs[i];
+      if (!last || now > last * ${WORTH}) return;
+      last = now;
+      levels.push([i, ...own(pos, nor, tri, number)]);
+    });
+    release([pos, nor, tri, looks, number]);
+    self.postMessage({ levels }, levels.flatMap((l) => l.slice(1).map((a) => a.buffer)));
+  } catch (err) {
+    self.postMessage({ error: String(err) });
+  }
+};
+${own}
+${release}`], { type: 'text/javascript' }));
+
+// The triangles `tri` with the corners they use alone: [pos, nor, tri]. `number` has a zero
+// for each corner there is, before and after. One that got corners of several tints, which
+// the shader would run through all colours between, gets its own, in the tint of the first.
+function own(pos, nor, tri, number) {
+  const tint = (v) => nor[v * 4 + 3], mixed = [];
+  for (let i = 0; i < tri.length; i += 3) if (tint(tri[i]) !== tint(tri[i + 1]) || tint(tri[i]) !== tint(tri[i + 2])) mixed.push(i);
+  const used = new Uint32Array(Math.min(tri.length, number.length) + mixed.length * 2), out = new Uint32Array(tri.length);
+  let many = 0;
+  for (let i = 0; i < tri.length; i++) {
+    const v = tri[i];
+    if (!number[v]) { used[many++] = v; number[v] = many; }
+    out[i] = number[v] - 1;
+  }
+  for (let i = 0; i < many; i++) number[used[i]] = 0;
+  const shared = many;
+  for (const i of mixed) for (const c of [1, 2]) { used[many] = tri[i + c]; out[i + c] = many++; }
+  const p = new Float32Array(many * 3), q = new Int8Array(many * 4);
+  for (let i = 0; i < many; i++) {
+    const v = used[i];
+    for (let c = 0; c < 3; c++) p[i * 3 + c] = pos[v * 3 + c];
+    for (let c = 0; c < 4; c++) q[i * 4 + c] = nor[v * 4 + c];
+  }
+  mixed.forEach((i, k) => { q[(shared + 2 * k) * 4 + 3] = q[(shared + 2 * k + 1) * 4 + 3] = tint(tri[i]); });
+  release([used]);
+  return [p, q, out];
 }
-function* levels(lend) {
-  const placed = (b) => cost(b.n.tri, b.n.seg) * b.matrices.length / 16;
-  if (!renderer.capabilities.isWebGL2 || bodies.reduce((sum, b) => sum + placed(b), 0) < HEAVY) return;
+
+// Some of these Workers, one job to each at a time. `free` waits until `n` have nothing to do
+// (one caller at a time), `thin` gives one a block, and `end` stops them all: what they had is
+// never answered, and who waits gets an error.
+function thinners() {
+  const all = [];
+  let wake = () => {}, failed = null;
+  const fail = (why) => { failed ||= new Error(why); wake(); };
+  try {
+    while (all.length < THINNERS) {
+      const worker = new Worker(thinnerUrl, { name: 'thinner' });
+      worker.onerror = (e) => { e.preventDefault(); fail(e.message || 'a Worker stopped'); };
+      // Chrome has no `onmessageerror` on a Worker.
+      worker.addEventListener('messageerror', () => fail('a block could not be received'));
+      all.push(worker);
+    }
+  } catch (e) { fail(String(e)); }
+  const idle = [...all];
+  return {
+    async free(n) {
+      while (idle.length < n && !failed) await new Promise((resolve) => { wake = resolve; });
+      if (failed) throw failed;
+    },
+    thin(job, then) {
+      const worker = idle.pop();
+      worker.onmessage = ({ data: { levels, error } }) => {
+        if (failed) return;
+        if (error) return fail(error);
+        try { then(levels); } catch (e) { return fail(String(e)); }
+        idle.push(worker);
+        wake();
+      };
+      worker.postMessage(job, [job.pos.buffer, job.nor.buffer, job.tri.buffer]);
+    },
+    end() { for (const w of all) w.terminate(); fail('stopped'); },
+  };
+}
+let stopLevels = () => {}; // called when another file is opened
+
+// Goes on once the model is on screen, a little at a time, until another file is opened. A
+// model without its levels is drawn whole.
+async function buildLevels() {
+  const mine = bodies, placed = (b) => cost(b.n.tri, b.n.seg) * b.matrices.length / 16;
+  if (!renderer.capabilities.isWebGL2) return;
+  if (bodies.reduce((sum, b) => sum + placed(b), 0) >= HEAVY) {
+    const lend = lender(), crew = thinners();
+    let from = 0, stopped = false;
+    stopLevels = () => { stopped = true; crew.end(); };
+    // Before each block: until a Worker is free, and the page had its turn.
+    const next = async () => {
+      await crew.free(1);
+      if (performance.now() - from < 10) return;
+      await new Promise((resolve) => setTimeout(resolve));
+      from = performance.now();
+      await crew.free(1); // it may have been stopped
+    };
+    try {
+      await levels(lend, crew, next, placed);
+    } catch (e) { // too little memory, say
+      if (!stopped) console.warn('no coarse levels:', e);
+    } finally {
+      stopLevels = () => {};
+      crew.end();
+      lend.end();
+    }
+    if (stopped || bodies !== mine) return;
+  }
+  levelled = mine.some((b) => b.blocks?.some(({ list }) => list.length > 1)); // those made are used
+  redraw(true); // sends what this view needs to the graphics card before the first move
+}
+async function levels(lend, crew, next, placed) {
   const heavy = bodies.map((b) => placed(b) >= HEAVY_BODY);
   const edges = bodies.map(() => []), faces = []; // as runs [start, count]: of each body, of the first
   for (const { body, type, start, count, fallback } of ranges.values()) {
@@ -1736,14 +1843,13 @@ function* levels(lend) {
     if (type === 'line' && !fallback && start < n.seg - n.wire) edges[body].push([start, count]);
     else if (type === 'face' && !body) faces.push([start, count]);
   }
-  const most = Math.max(...bodies.map((b, k) => (heavy[k] ? b.n.vert : 0)));
-  const scratch = ['first', 'point', 'xy', 'zn', 'number'].map((name) => lend(name, Uint32Array, most));
-  // What stands once comes last: it takes longer than all the others, and those help as soon
-  // as they are there. The largest first, so that the arrays lent need not grow.
-  const order = [...bodies.keys()].filter((k) => heavy[k]).sort((a, b) => !a - !b || bodies[b].n.tri - bodies[a].n.tri);
+  const number = lend('number', Uint32Array, Math.max(...bodies.map((b, k) => (heavy[k] ? b.n.vert : 0))));
+  // Each helps as soon as it is there, and what stands at the most places helps the most for
+  // the time it takes. So what stands once comes last.
+  const order = [...bodies.keys()].filter((k) => heavy[k]).sort((a, b) => bodies[b].matrices.length - bodies[a].matrices.length || bodies[b].n.tri - bodies[a].n.tri);
   for (const k of order) {
-    const b = bodies[k], blocks = [];
-    const merge = merger(b, scratch, lend), wires = b.n.seg - b.n.wire;
+    await next();
+    const b = bodies[k], blocks = [], wires = b.n.seg - b.n.wire, thin = []; // `thin`: what makes each block's levels
     // three.js sorts by its centre: with the body's own for all, see-through faces are drawn
     // in the same order as in the whole form, and blend the same.
     const ball = new THREE.Sphere();
@@ -1752,8 +1858,8 @@ function* levels(lend) {
       ball.copy(b.mesh.geometry.boundingSphere);
     }
     // `whole` makes the block's objects as they are, to stand where the attribute given
-    // says. `of` says which of the body's faces or segments it holds.
-    const block = (of, [lo, hi], tri, line, wire, whole) => {
+    // says. `of` says which of the body's faces or segments it holds, `runs` its edges.
+    const block = (of, [lo, hi], tri, runs, wire, whole) => {
       const diagonal = Math.hypot(...hi.map((x, c) => x - lo[c])), list = [];
       const centre = hi.map((x, c) => (x + lo[c]) / 2), radius = diagonal / 2;
       const level = (cell, tris, segs, make) => {
@@ -1769,54 +1875,73 @@ function* levels(lend) {
         list.push({ cell, base: { tris: [cost(0, segs), cost(tris, segs), cost(tris, segs)], objs, at },
           lit: { tris: [cost(0, segs), cost(tris, 2 * segs), cost(tris, 2 * segs)], objs: null, at: null } });
       };
-      const all = line.ends.length / 8 + wire;
-      let last = cost(tri.length / 3, all);
+      const all = runs.reduce((sum, r) => sum + r[1], wire);
       level(0, tri.length / 3, all, whole);
-      for (let n = FINEST; n >= COARSEST && diagonal > 0; n /= 2) {
-        const cell = diagonal / n;
-        tri = merge(tri, lo, cell);
-        line = mergeLines(line, lo, cell, lend);
-        const segs = line.ends.length / 8 + wire, now = cost(tri.length / 3, segs);
-        if (now > last * WORTH) continue;
-        last = now;
-        level(cell, tri.length / 3, segs, (at) => {
-          let lines = null;
-          if (segs) {
-            const ends = segmentArray(segs);
-            ends.set(line.ends);
-            copyEnds(b, wires, wire, ends, line.ends.length); // wireframe curves stay whole
-            lines = placedLines(ends, segs, M.edges, at);
+      const coarser = () => {
+        const cells = [0], lines = [null], segs = [all];
+        let line = edgesOf(b, runs, lend);
+        for (let n = FINEST; n >= COARSEST && diagonal > 0; n /= 2) {
+          line = mergeLines(line, lo, diagonal / n, lend);
+          cells.push(diagonal / n); lines.push(line.ends.slice()); segs.push(line.ends.length / 8 + wire);
+        }
+        const add = ([i, pos, nor, tri]) => level(cells[i], tri ? tri.length / 3 : 0, segs[i], (at) => {
+          let some = null;
+          if (segs[i]) {
+            const ends = segmentArray(segs[i]);
+            ends.set(lines[i]);
+            copyEnds(b, wires, wire, ends, lines[i].length); // wireframe curves stay whole
+            some = placedLines(ends, segs[i], M.edges, at);
           }
-          return [tri.length ? atPlaces(new THREE.Mesh(faceGeometry(...merge.corners(tri)), M.face), at) : null, lines];
+          return [tri?.length ? atPlaces(new THREE.Mesh(faceGeometry(pos, nor, tri), M.face), at) : null, some];
         });
-      }
+        const adopt = (levels) => {
+          // What was lit meanwhile was made without them, see showCoarse.
+          const { lit } = list[0];
+          for (const o of lit.objs || []) {
+            o.removeFromParent();
+            if (o.isInstancedMesh) o.dispatchEvent({ type: 'dispose' }); // the rest is shared
+          }
+          lit.objs = lit.at = null;
+          levels.forEach(add);
+        };
+        if (tri.length) {
+          const [p, q, t] = own(b.pos, b.nor, tri, number);
+          return crew.thin({ pos: p, nor: q, tri: t, cells, segs }, (levels) => { adopt(levels); release(lines.slice(1)); });
+        }
+        let last = 2 * all;
+        adopt(cells.flatMap((_, i) => {
+          if (!i || !last || 2 * segs[i] > last * WORTH) return [];
+          last = 2 * segs[i];
+          return [[i]];
+        }));
+        release(lines.slice(1));
+      };
       // From where each place of it was seen; edges alone are not looked for.
       // (Nor of more places than a look can tell apart.)
       const n = b.matrices.length / 16, seen = of?.[0] === 'segs' || n > 65536 ? null : new Uint32Array(n);
       const made = { body: b, list, centre, radius, of, seen, now: null, lit: null, cut: false };
       made.spots = spotsOf(made, b);
       blocks.push(made);
+      thin.push(coarser);
     };
-    const none = { ends: new Float32Array(0), runs: [] };
     if (k) {
-      block(null, b.corners, b.tri, edgesOf(b, edges[k], lend), b.n.wire, (at) => [b.mesh && facesOf(b, [0, b.n.tri], M.face, at),
+      block(null, b.corners, b.tri, edges[k], b.n.wire, (at) => [b.mesh && facesOf(b, [0, b.n.tri], M.face, at),
         b.lines && linesFrom(b.lines.userData.texture, 0, b.n.seg, M.edges, at)]);
-      b.blocks = blocks;
-      yield;
-      continue;
+    } else {
+      for (const { start, count, box } of blocksOf(faces, 1, (i, c, e) => b.pos[b.tri[i * 3 + e] * 3 + c], 3)) {
+        block(['faces', start, count], box, b.tri.subarray(start * 3, (start + count) * 3), [], 0, (at) => [facesOf(b, [start, count], M.face, at)]);
+        await next();
+      }
+      for (const { runs, start, count, box } of blocksOf(edges[0], 2, (i, c, e) => b.segs[i * 6 + e * 3 + c], 2)) {
+        block(['segs', start, count], box, new Uint32Array(0), runs, 0, () => [linesOf(b.lines, start, count, M.edges)]);
+        await next();
+      }
+      if (b.n.wire) block(['segs', wires, b.n.wire], b.corners, new Uint32Array(0), [], b.n.wire, () => [linesOf(b.lines, wires, b.n.wire, M.edges)]);
     }
-    for (const { start, count, box } of blocksOf(faces, 1, (i, c, e) => b.pos[b.tri[i * 3 + e] * 3 + c], 3)) {
-      block(['faces', start, count], box, b.tri.subarray(start * 3, (start + count) * 3), none, 0, (at) => [facesOf(b, [start, count], M.face, at)]);
-      yield;
-    }
-    for (const { runs, start, count, box } of blocksOf(edges[0], 2, (i, c, e) => b.segs[i * 6 + e * 3 + c], 2)) {
-      block(['segs', start, count], box, new Uint32Array(0), edgesOf(b, runs, lend), 0, () => [linesOf(b.lines, start, count, M.edges)]);
-      yield;
-    }
-    if (b.n.wire) block(['segs', wires, b.n.wire], b.corners, new Uint32Array(0), none, b.n.wire, () => [linesOf(b.lines, wires, b.n.wire, M.edges)]);
-    b.blocks = blocks;
-    yield;
+    b.blocks = blocks; // each of use from now on, as it is until its levels come
+    for (const make of thin) { await next(); make(); }
   }
+  await crew.free(THINNERS);
 }
 
 // Cut `runs`, which follow one another, into blocks that lie close: { runs, start, count,
@@ -1843,13 +1968,13 @@ function blocksOf(runs, each, at, ends) {
   return out;
 }
 
-// Arrays to work in, used again and again: made anew for every level they come to some 2 GB
-// on a large model, which a browser may leave lying for a while. Returns a function that
+// Arrays to work in, used again and again: made anew for every level, a browser may leave
+// them lying for a while. Returns a function that
 // gives `n` numbers of the array `name`, which hold whatever was left in them; they are good
 // until that name is asked for again. A name in `turns` stands for two arrays, given in turn,
 // so that a level can be made out of the one before. Its `end` gives them all back.
 function lender() {
-  const kept = {}, turns = { tri: 0, ends: 0 };
+  const kept = {}, turns = { ends: 0 };
   const lend = (name, Kind, n) => {
     const key = name in turns ? name + (turns[name] ^= 1) : name, had = kept[key];
     if (!(had?.length >= n)) {
@@ -1863,72 +1988,6 @@ function lender() {
   return lend;
 }
 
-// Returns a function that thins the triangles `tri` of a body to cells of size `cell` from
-// `lo` on: all corners in a cell that face about the same way, in one colour, become the
-// first of them, and a triangle with two corners in one cell goes. Cells of a level lie whole
-// within those of the next. Its `corners` gives what it returned last with corners of its
-// own, [pos, nor, tri]: all in one cell stand at the same point, so nothing gapes.
-// `scratch` is five arrays with a number for each corner: the first two hold vertex numbers
-// from 1 on, the next two the cell (x and y; z's 13 bits and the normal's), and the last is
-// all zeros between calls. What it returns is lent, see `lender`; the corners are not.
-function merger({ pos, nor }, [first, point, xy, zn, number], lend) {
-  const n = pos.length / 3;
-  // In 32 steps to an axis, some 4 degrees: any coarser, and flat faces that meet at a slight
-  // angle share a normal, so they change colour once the view rests.
-  const facing = (x) => (x + 127) >> 3;
-  const merge = (tri, lo, cell) => {
-    const size = 2 ** Math.ceil(Math.log2(Math.max(16, Math.min(n, tri.length) * 1.5)));
-    const table = lend('table', Uint32Array, size).fill(0), points = lend('points', Uint32Array, size).fill(0);
-    const out = lend('tri', Uint32Array, tri.length);
-    let low = n, high = 0; // the corners in use: a block has few of the body's
-    for (let i = 0; i < tri.length; i++) { const v = tri[i]; if (v < low) low = v; if (v > high) high = v; }
-    first.fill(0, low, high + 1);
-    const firstOf = (v) => {
-      if (first[v]) return;
-      const p = v * 3, q = v * 4;
-      const a = xy[v] = Math.floor((pos[p] - lo[0]) / cell) + Math.floor((pos[p + 1] - lo[1]) / cell) * 8192;
-      const z = Math.floor((pos[p + 2] - lo[2]) / cell);
-      const b = zn[v] = z + (facing(nor[q]) + 32 * facing(nor[q + 1]) + 1024 * facing(nor[q + 2])) * 8192;
-      for (let s = hashOf(a, b); ; s++) {
-        const w = table[s &= size - 1];
-        if (!w) { table[s] = first[v] = v + 1; break; }
-        if (xy[w - 1] === a && zn[w - 1] === b && nor[w * 4 - 1] === nor[q + 3]) { first[v] = w; return; }
-      }
-      for (let s = hashOf(a, z); ; s++) {
-        const w = points[s &= size - 1];
-        if (!w) { points[s] = point[v] = v + 1; return; }
-        if (xy[w - 1] === a && (zn[w - 1] & 8191) === z) { point[v] = w; return; }
-      }
-    };
-    const together = (v, w) => xy[v] === xy[w] && ((zn[v] ^ zn[w]) & 8191) === 0;
-    let at = 0;
-    for (let i = 0; i < tri.length; i += 3) {
-      const a = tri[i], b = tri[i + 1], c = tri[i + 2];
-      firstOf(a); firstOf(b); firstOf(c);
-      if (together(a, b) || together(b, c) || together(c, a)) continue;
-      out[at++] = first[a] - 1; out[at++] = first[b] - 1; out[at++] = first[c] - 1;
-    }
-    return out.subarray(0, at);
-  };
-  merge.corners = (tri) => {
-    const used = lend('used', Uint32Array, tri.length), out = new Uint32Array(tri.length);
-    let many = 0;
-    for (let i = 0; i < tri.length; i++) {
-      const v = tri[i];
-      if (!number[v]) { used[many++] = v; number[v] = many; }
-      out[i] = number[v] - 1;
-    }
-    const p = new Float32Array(many * 3), q = new Int8Array(many * 4);
-    for (let i = 0; i < many; i++) {
-      const v = used[i], from = (point[v] - 1) * 3;
-      number[v] = 0;
-      for (let c = 0; c < 3; c++) p[i * 3 + c] = pos[from + c];
-      for (let c = 0; c < 4; c++) q[i * 4 + c] = nor[v * 4 + c];
-    }
-    return [p, q, out];
-  };
-  return merge;
-}
 function hashOf(a, b) {
   const h = Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca6b);
   return (h ^ (h >>> 15)) >>> 0;
@@ -3621,6 +3680,7 @@ let opening = 0; // counts the files opened: an older one stops when it sees a n
 
 async function loadBlob(blob, up = 'y', fetched = false) {
   const me = ++opening;
+  stopLevels(); // the reader needs the room
   // The last file stays on screen while this one is read.
   document.getElementById('steps').firstChild.hidden = !fetched;
   showStep(READING, 0);
