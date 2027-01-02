@@ -625,7 +625,8 @@ function readStep(file, progress, helped = helps(file)) {
       finish();
     };
     worker.onerror = (e) => { e.preventDefault(); fail(e.message || 'the reader stopped'); };
-    worker.onmessageerror = () => fail('the read result could not be received');
+    // Chrome has no `onmessageerror` on a Worker.
+    worker.addEventListener('messageerror', () => fail('the read result could not be received'));
     let port;
     if (helper) {
       const channel = new MessageChannel();
@@ -636,7 +637,7 @@ function readStep(file, progress, helped = helps(file)) {
         finish();
       };
       helper.onerror = (e) => { e.preventDefault(); fail(); };
-      helper.onmessageerror = () => fail();
+      helper.addEventListener('messageerror', () => fail());
       helper.postMessage({ module: wasmModule, port: channel.port2 }, [channel.port2]);
     }
     const send = (what, moved = []) => worker.postMessage({ module: wasmModule, port, ...what }, port ? [port, ...moved] : moved);
